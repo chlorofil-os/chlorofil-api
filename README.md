@@ -97,4 +97,10 @@ changes and update `docs/contract-coverage.md`.
   against a server with bearer auth and every level, as the framework's `contract:fuzz` does
   against its fake. Needs uv or Docker.
 
+- `npm run app:check`: chlorofil-app (`APP_SRC`, default `../chlorofil-app`) with
+  `examples/chlorofil-app.patch` applied, `npm ci`, `npm run build`, then `vite preview` of the
+  build against this API and `scripts/app-e2e.mjs` in Chromium: the seed loads from the API, the
+  counter's count reaches the server and a fresh browser context shows it, no console errors or
+  unexpected failed requests. Needs network for `npm ci` and Playwright's Chromium.
+
 Gitea Actions runs `npm run check` on pushes and pull requests.

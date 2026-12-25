@@ -10,6 +10,7 @@
     "start": "node src/main.js",
     "test": "node --test --test-concurrency=4 \"test/*.test.js\"",
     "check": "node --check src/main.js && node --check src/engine.js && npm test",
-    "contract:fuzz": "node scripts/contract-fuzz.mjs"
+    "contract:fuzz": "node scripts/contract-fuzz.mjs",
+    "app:check": "bash scripts/app-check.sh"
   }
 }

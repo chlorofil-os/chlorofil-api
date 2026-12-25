@@ -159,3 +159,21 @@ test("history, export and import", async (t) => {
   const after = (await call("GET", `/workspaces/${ws}/document`)).json;
   assert.equal(after.tree.children[0].title, "imported");
 });
+
+test("listWorkspaces pages by cursor without repeats when workspaces change between pages", async (t) => {
+  const { call } = await start(t);
+  const ids = [];
+  for (let i = 0; i < 5; i++) ids.push(await workspace(call, `W${i}`));
+  ids.sort();
+  const first = (await call("GET", "/workspaces?limit=2")).json;
+  assert.deepEqual(first.items.map((w) => w.id), ids.slice(0, 2));
+  assert.equal(first.next, ids[1]);
+  await call("DELETE", `/workspaces/${ids[0]}`);
+  const second = (await call("GET", `/workspaces?limit=2&cursor=${first.next}`)).json;
+  assert.deepEqual(second.items.map((w) => w.id), ids.slice(2, 4));
+  const last = (await call("GET", `/workspaces?limit=2&cursor=${second.next}`)).json;
+  assert.deepEqual(last.items.map((w) => w.id), ids.slice(4));
+  assert.equal(last.next, null);
+  assert.equal((await call("GET", "/workspaces?limit=0")).status, 400);
+  assert.equal((await call("GET", "/workspaces")).json.items.length, 4);
+});

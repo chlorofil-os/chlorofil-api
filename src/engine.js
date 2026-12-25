@@ -876,6 +876,24 @@ const workspaceInfo = (ws) => ({
 
 /* ------------------------------------------------------------------ operations */
 
+/**
+ * `GET /workspaces`: the caller's workspaces by id, `limit` per page (default 200, at most
+ * `limits.maxPullLimit`). The cursor is the last id served (keyset), so workspaces created or
+ * deleted between pages neither repeat nor shift the rest; any cursor string is a position.
+ */
+function listWorkspaces(url, user) {
+  const raw = url.searchParams.get("limit");
+  if (raw !== null && !/^[1-9]\d*$/.test(raw)) throw invalid("/limit", "limit must be an integer ≥ 1");
+  const limit = raw === null ? 200 : Math.min(Number(raw), MAX_PULL_LIMIT);
+  const after = (url.searchParams.get("cursor") ?? "").toLowerCase();
+  const visible = [...workspaces.values()]
+    .filter((ws) => ws.records.has("root") && hasAccess(ws, user) && ws.id.toLowerCase() > after)
+    .sort((a, b) => (a.id.toLowerCase() < b.id.toLowerCase() ? -1 : 1));
+  const items = visible.slice(0, limit);
+  const next = visible.length > limit ? items.at(-1).id.toLowerCase() : null;
+  return { status: 200, body: { items: items.map(workspaceInfo), next } };
+}
+
 function capabilities() {
   return {
     levels: LEVELS,
@@ -3192,15 +3210,7 @@ const ROUTES = [
   ["POST", /^\/workspaces\/([^/]+)\/import$/, (c) => importWorkspace(c.req, c.m[1], c.body, c.user)],
   ["GET", /^\/workspaces\/([^/]+)\/export$/, (c) => exportWorkspace(c.m[1], c.user)],
   ["GET", /^\/jobs\/([^/]+)$/, (c) => getJob(c.m[1], c.user)],
-  ["GET", /^\/workspaces$/, (c) => {
-    requireLevel("L1", "listWorkspaces");
-    const limit = c.url.searchParams.get("limit");
-    if (limit !== null && !/^[1-9]\d*$/.test(limit)) throw invalid("/limit", "limit must be an integer ≥ 1");
-    const items = [...workspaces.values()]
-      .filter((ws) => ws.records.has("root") && hasAccess(ws, c.user))
-      .map(workspaceInfo);
-    return { status: 200, body: { items, next: null } };
-  }],
+  ["GET", /^\/workspaces$/, (c) => (requireLevel("L1", "listWorkspaces"), listWorkspaces(c.url, c.user))],
   ["POST", /^\/workspaces$/, (c) => (requireLevel("L1", "createWorkspace"), createWorkspace(c.body, c.user))],
   ["GET", /^\/workspaces\/([^/]+)$/, (c) => {
     requireLevel("L1", "getWorkspace");

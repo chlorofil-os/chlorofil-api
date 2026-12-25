@@ -1,86 +1,55 @@
-import { randomUUID } from "node:crypto";
+/**
+ * The HTTP server: SQLite-backed engine state (src/store.js), bearer identities (src/auth.js),
+ * notification transport (src/delivery.js) and the contract routes (src/engine.js).
+ *
+ * The engine keeps one process-wide state, so `createApi` is called once per process.
+ */
 import { createServer } from "node:http";
-import { DatabaseSync } from "node:sqlite";
-import { invalid, limits, Problem, readDocument, uuid } from "./document.js";
+import { createAuth, loadUsers } from "./auth.js";
+import { installTransport } from "./delivery.js";
+import { handle, setDirectory, setOriginPolicy } from "./engine.js";
+import { openStore } from "./store.js";
 
-function send(res, status, value) {
-  res.writeHead(status, {
-    "Content-Type": status >= 400 ? "application/problem+json" : "application/json",
-    "Cache-Control": "no-store",
-  });
-  res.end(typeof value === "string" ? value : JSON.stringify(value));
-}
+/**
+ * The request line and headers may hold 64 KiB: a query parameter at its contract `maxLength` of
+ * 4-byte characters, percent-encoded, passes Node's 16 KiB default.
+ */
+const MAX_HEADER_BYTES = 64 * 1024;
 
-export function createApi(filename) {
-  const db = new DatabaseSync(filename);
-  db.exec(`
-    PRAGMA busy_timeout = 5000;
-    CREATE TABLE IF NOT EXISTS workspaces (
-      id TEXT PRIMARY KEY, rev TEXT NOT NULL, document TEXT NOT NULL
-    ) STRICT;
-  `);
-  const get = db.prepare("SELECT rev, document FROM workspaces WHERE id = ?");
-  const revision = db.prepare("SELECT rev FROM workspaces WHERE id = ?");
-  const insert = db.prepare("INSERT INTO workspaces VALUES (?, ?, ?) ON CONFLICT(id) DO NOTHING");
-  const update = db.prepare("UPDATE workspaces SET rev = ?, document = ? WHERE id = ? AND rev = ?");
+/**
+ * Opens `filename`, loads it and returns an unstarted HTTP server. `usersFile` (API_USERS_FILE)
+ * turns on bearer auth; `allowedOrigins` (API_ALLOWED_ORIGINS) are the browser origins granted
+ * credentialed CORS.
+ */
+export function createApi({
+  filename,
+  usersFile = process.env.API_USERS_FILE,
+  allowedOrigins = (process.env.API_ALLOWED_ORIGINS ?? "").split(","),
+} = {}) {
+  const store = openStore(filename);
+  const auth = usersFile ? createAuth(loadUsers(usersFile)) : null;
+  if (auth) setDirectory(auth.directory);
+  const origins = new Set(allowedOrigins.map((o) => o.trim()).filter(Boolean));
+  setOriginPolicy((origin) => origins.has(origin));
+  installTransport();
 
-  async function handle(req, res) {
-    const path = req.url.split("?")[0];
-    if (path === "/capabilities" && req.method === "GET") {
-      return send(res, 200, {
-        levels: ["L0"],
-        auth: [{ type: "none" }],
-        conflictPolicy: "client",
-        limits,
-        features: {},
-      });
-    }
-    const match = /^\/workspaces\/([^/]+)\/document$/.exec(path);
-    if (!match || !["GET", "PUT"].includes(req.method)) {
-      throw new Problem(501, "not-implemented", "Only L0 document storage is available");
-    }
-    const id = match[1].toLowerCase();
-    if (!uuid.test(id)) invalid("Expected workspace UUID");
-    const none = req.headers["if-none-match"];
-    if (req.method === "GET") {
-      const row = get.get(id);
-      if (!row) throw new Problem(404, "not-found", "Workspace not found");
-      const tag = '"' + row.rev + '"';
-      res.setHeader("ETag", tag);
-      if (none === "*" || none?.split(",").some((t) => t.trim().replace(/^W\//, "") === tag)) {
-        return send(res, 304);
-      }
-      return send(res, 200, row.document);
-    }
-
-    const expected = req.headers["if-match"];
-    if (none !== undefined && (none !== "*" || expected !== undefined)) {
-      invalid("Use If-None-Match: * alone to create");
-    }
-    if (!expected && !none) {
-      throw new Problem(428, "precondition-required", "Supply If-Match or If-None-Match");
-    }
-    const json = await readDocument(req);
-    const rev = randomUUID();
-    const previous = /^"([^"]+)"$/.exec(expected)?.[1] ?? null;
-    const result = none ? insert.run(id, rev, json) : update.run(rev, json, id, previous);
-    if (!result.changes) {
-      throw new Problem(412, "precondition-failed", "Revision mismatch", {
-        currentRev: revision.get(id)?.rev ?? null,
-      });
-    }
-    res.setHeader("ETag", '"' + rev + '"');
-    send(res, none ? 201 : 200, { rev });
-  }
-
-  const server = createServer((req, res) => {
+  const server = createServer({ maxHeaderSize: MAX_HEADER_BYTES }, (req, res) => {
+    req.apiUser = auth?.userOf(req) ?? null;
     handle(req, res).catch((error) => {
-      req.resume();
-      if (error instanceof Problem) return send(res, error.body.status, error.body);
       console.error(error);
-      send(res, 500, { status: 500, type: "about:blank", title: "Internal server error" });
+      if (!res.headersSent) {
+        res.writeHead(500, { "Content-Type": "application/problem+json" });
+        res.end(JSON.stringify({ type: "urn:chlorofil:problem:server-error", title: "Server error", status: 500 }));
+      } else res.destroy();
     });
   });
-  server.once("close", () => db.close());
+  const prune = setInterval(() => store.pruneMutations(), 3_600_000);
+  prune.unref();
+  server.once("close", () => {
+    clearInterval(prune);
+    store.flush();
+    store.close();
+  });
+  server.store = store;
   return server;
 }

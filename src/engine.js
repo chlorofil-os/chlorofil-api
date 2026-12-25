@@ -16,7 +16,7 @@
  * - no `/_fake/*` test hooks and no OAuth connectors; `handle(req, res)` is exported instead of a
  *   listening server.
  */
-import { createHmac, randomUUID } from "node:crypto";
+import { createHash, createHmac, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 
 /** `API_<NAME>` (dashes as underscores), else `fallback`. */
@@ -104,8 +104,24 @@ const seqOf = (checkpoint) => {
 };
 /** Processed push mutations: mutationId → [outcome array, entry] (spec 06-persistence-sync §7, replay). */
 const mutations = new Map();
-/** Stream tickets: ticket → { until (ms), user }. */
+/**
+ * Stream tickets: SHA-256 of the ticket (hex) → { until (ms), user }. Hashed so the database
+ * (src/store.js) never holds a usable ticket.
+ */
 const tickets = new Map();
+const ticketKey = (ticket) => createHash("sha256").update(String(ticket)).digest("hex");
+
+/** Consumes a stream ticket (single use): its user, or 401 when unknown or expired. */
+function redeemTicket(ticket) {
+  const key = ticketKey(ticket);
+  const issued = tickets.get(key);
+  if (issued) {
+    tickets.delete(key);
+    dirty.tickets.set(key, "delete");
+  }
+  if (!issued || issued.until < Date.now()) throw problem(401, "unauthenticated", "Invalid stream ticket");
+  return issued.user;
+}
 /** Link tokens (L4): token → { wsId, linkId }; revoked ones answer 410. */
 const linkTokens = new Map();
 const revokedTokens = new Set();
@@ -126,6 +142,14 @@ export const dirty = {
   notifications: false,
   /** Blob keys (`<ws>/<id>`) → "put" | "delete". */
   blobs: new Map(),
+  /** Import job ids whose state changed. */
+  jobs: new Set(),
+  /** Stream ticket keys → "put" | "delete". */
+  tickets: new Map(),
+  /** User-stream events appended since the last flush: `{ user, seq, frame }`. */
+  userEvents: [],
+  /** Users whose feed dropped old events (`from` moved). */
+  feeds: new Set(),
 };
 const markWorkspace = (wsId) => dirty.workspaces.add(wsId);
 const markCard = (wsId, id) => {
@@ -1056,12 +1080,13 @@ const jobs = new Map();
 /**
  * A job that runs `work` on the next turn of the event loop as `user` (the writer of its records):
  * `queued`, then `running`, then `succeeded` with its result or `failed` with the Problem it throws.
- * Jobs live in memory only; a restart forgets them (their writes are flushed when they finish).
+ * Jobs are saved (src/store.js); one a restart interrupted is restored as `failed`.
  */
 function startJob(user, work) {
   const at = now();
   const job = { id: randomUUID(), user: user ?? null, status: "queued", createdAt: at, updatedAt: at };
   jobs.set(job.id, job);
+  dirty.jobs.add(job.id);
   setImmediate(() => {
     job.status = "running";
     writer = job.user;
@@ -1077,6 +1102,7 @@ function startJob(user, work) {
       writer = null;
     }
     job.updatedAt = now();
+    dirty.jobs.add(job.id);
     afterBackground();
   });
   return job;
@@ -1632,10 +1658,7 @@ function stream(req, res, ws, url, headerUser) {
   const ticket = url.searchParams.get("ticket");
   let user = headerUser;
   if (ticket !== null) {
-    const issued = tickets.get(ticket);
-    tickets.delete(ticket);
-    if (!issued || issued.until < Date.now()) throw problem(401, "unauthenticated", "Invalid stream ticket");
-    user = issued.user;
+    user = redeemTicket(ticket);
   }
   if (BEARER && !user) throw problem(401, "unauthenticated", "Sign in required");
   const resume = req.headers["last-event-id"] ?? url.searchParams.get("lastEventId");
@@ -1668,7 +1691,8 @@ function stream(req, res, ws, url, headerUser) {
 function streamTicket(user) {
   const ticket = randomUUID();
   const until = Date.now() + 60_000;
-  tickets.set(ticket, { until, user });
+  tickets.set(ticketKey(ticket), { until, user });
+  dirty.tickets.set(ticketKey(ticket), "put");
   return { status: 201, body: { ticket, expiresAt: new Date(until).toISOString() } };
 }
 
@@ -2118,7 +2142,11 @@ function sendUserEvent(user, type, data) {
   const frame = userFrame(seq, type, data);
   const feed = feedOf(user);
   feed.events.push({ seq, frame });
-  if (feed.events.length > USER_FEED_MAX) feed.from = feed.events.shift().seq;
+  dirty.userEvents.push({ user, seq, frame });
+  if (feed.events.length > USER_FEED_MAX) {
+    feed.from = feed.events.shift().seq;
+    dirty.feeds.add(user);
+  }
   for (const res of userStreams.get(user) ?? []) res.write(frame);
 }
 
@@ -2701,10 +2729,7 @@ function userStream(req, res, url, headerUser) {
   const ticket = url.searchParams.get("ticket");
   let user = headerUser;
   if (ticket !== null) {
-    const issued = tickets.get(ticket);
-    tickets.delete(ticket);
-    if (!issued || issued.until < Date.now()) throw problem(401, "unauthenticated", "Invalid stream ticket");
-    user = issued.user;
+    user = redeemTicket(ticket);
   }
   if (!user) throw problem(401, "unauthenticated", "Sign in required");
   const resume = req.headers["last-event-id"] ?? url.searchParams.get("lastEventId");
@@ -3353,6 +3378,7 @@ export async function handle(req, res) {
       writer = null;
     }
     if (result.streaming) {
+      await flushOrExit();
       done(200);
       return;
     }
@@ -3472,6 +3498,53 @@ export function restoreWorkspace(id, meta, cards, versions, activity) {
   }
   dirty.workspaces.delete(id);
   return ws;
+}
+
+/** Import job `id` as saved (with its owner), else undefined. */
+export const jobById = (id) => jobs.get(id);
+
+/**
+ * Restores an import job (boot). One that was queued or running when the process stopped lost its
+ * work, so it becomes `failed` (500) and is marked to be saved so.
+ */
+export function restoreJob(job) {
+  if (job.status === "queued" || job.status === "running") {
+    job.status = "failed";
+    job.problem = {
+      type: "urn:chlorofil:problem:server-error",
+      title: "Import interrupted by a server restart",
+      status: 500,
+    };
+    job.updatedAt = now();
+    dirty.jobs.add(job.id);
+  }
+  jobs.set(job.id, job);
+}
+
+/** Stream ticket `key` as saved, else undefined. */
+export const ticketByKey = (key) => tickets.get(key);
+
+/** Drops expired stream tickets (hourly, src/store.js). */
+export function pruneTickets(at = Date.now()) {
+  for (const [key, value] of tickets) {
+    if (value.until < at) {
+      tickets.delete(key);
+      dirty.tickets.set(key, "delete");
+    }
+  }
+}
+
+/** Restores an unexpired stream ticket (boot). */
+export function restoreTicket(key, value) {
+  if (value.until >= Date.now()) tickets.set(key, value);
+}
+
+/** `user`'s feed position below which nothing is replayed (src/store.js). */
+export const feedFrom = (user) => userFeeds.get(user)?.from ?? 0;
+
+/** Restores one user's stream feed (boot): `events` `{ seq, frame }` oldest first. */
+export function restoreFeed(user, from, events) {
+  userFeeds.set(user, { from, events: events.slice(-USER_FEED_MAX) });
 }
 
 /** Restores a remembered push mutation (boot). */

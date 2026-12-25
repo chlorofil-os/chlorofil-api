@@ -12,23 +12,32 @@ import {
   blobSaved,
   cardRow,
   dirty,
+  feedFrom,
   forgetMutations,
+  jobById,
   mutationById,
   notificationState,
+  pruneTickets,
   restoreBlob,
+  restoreFeed,
+  restoreJob,
   restoreMutation,
   restoreNotificationState,
   restoreServerState,
+  restoreTicket,
   restoreWorkspace,
   serverState,
   setBlobReader,
   setFlush,
+  ticketByKey,
   workspaceById,
   workspaceMeta,
 } from "./engine.js";
 
 /** How long a push mutation id is remembered for replay (`limits.mutationIdRetentionSeconds`). */
 export const MUTATION_RETENTION_SECONDS = 86400;
+/** How long a finished import job stays readable with `GET /jobs/{id}`. */
+export const JOB_RETENTION_SECONDS = 7 * 86400;
 /** Versions kept per workspace (the engine's `MAX_VERSIONS`). */
 const MAX_VERSIONS = 10000;
 
@@ -82,6 +91,26 @@ CREATE TABLE IF NOT EXISTS user_inboxes (
 CREATE TABLE IF NOT EXISTS notification_state (
   id INTEGER PRIMARY KEY CHECK (id = 1),
   state TEXT NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS jobs (
+  id TEXT PRIMARY KEY,
+  value TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS stream_tickets (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL,
+  until INTEGER NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS user_events (
+  user_id TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  frame TEXT NOT NULL,
+  PRIMARY KEY (user_id, seq)
+) STRICT;
+CREATE TABLE IF NOT EXISTS user_feeds (
+  user_id TEXT PRIMARY KEY,
+  from_seq INTEGER NOT NULL
 ) STRICT;
 CREATE TABLE IF NOT EXISTS push_mutations (
   id TEXT PRIMARY KEY,
@@ -138,6 +167,23 @@ export function openStore(filename) {
   for (const r of inboxRows) savedInboxes.set(r.user_id, r.inbox);
   savedNotificationRest = rest?.state ?? "";
 
+  db.prepare("DELETE FROM jobs WHERE updated_at < ?").run(Date.now() - JOB_RETENTION_SECONDS * 1000);
+  for (const j of db.prepare("SELECT value FROM jobs").all()) restoreJob(JSON.parse(j.value));
+  db.prepare("DELETE FROM stream_tickets WHERE until < ?").run(Date.now());
+  for (const t of db.prepare("SELECT key, value FROM stream_tickets").all()) {
+    restoreTicket(t.key, JSON.parse(t.value));
+  }
+  const froms = new Map(db.prepare("SELECT user_id, from_seq FROM user_feeds").all().map((f) => [f.user_id, Number(f.from_seq)]));
+  const feeds = new Map();
+  for (const e of db.prepare("SELECT user_id, seq, frame FROM user_events ORDER BY user_id, seq").all()) {
+    let list = feeds.get(e.user_id);
+    if (!list) feeds.set(e.user_id, (list = []));
+    list.push({ seq: Number(e.seq), frame: e.frame });
+  }
+  for (const user of new Set([...froms.keys(), ...feeds.keys()])) {
+    restoreFeed(user, froms.get(user) ?? 0, feeds.get(user) ?? []);
+  }
+
   const blobBytes = db.prepare("SELECT bytes FROM blobs WHERE workspace_id = ? AND id = ?");
   setBlobReader((key) => {
     const [wsId, id] = key.split("/");
@@ -181,6 +227,21 @@ export function openStore(filename) {
       `INSERT INTO notification_state (id, state) VALUES (1, ?)
        ON CONFLICT (id) DO UPDATE SET state = excluded.state`,
     ),
+    upsertJob: db.prepare(
+      `INSERT INTO jobs (id, value, updated_at) VALUES (?, ?, ?)
+       ON CONFLICT (id) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+    ),
+    upsertTicket: db.prepare(
+      `INSERT INTO stream_tickets (key, value, until) VALUES (?, ?, ?)
+       ON CONFLICT (key) DO UPDATE SET value = excluded.value, until = excluded.until`,
+    ),
+    deleteTicket: db.prepare("DELETE FROM stream_tickets WHERE key = ?"),
+    insertUserEvent: db.prepare("INSERT OR REPLACE INTO user_events (user_id, seq, frame) VALUES (?, ?, ?)"),
+    upsertFeed: db.prepare(
+      `INSERT INTO user_feeds (user_id, from_seq) VALUES (?, ?)
+       ON CONFLICT (user_id) DO UPDATE SET from_seq = excluded.from_seq`,
+    ),
+    trimUserEvents: db.prepare("DELETE FROM user_events WHERE user_id = ? AND seq <= ?"),
     upsertServer: db.prepare(
       `INSERT INTO server_state (id, state) VALUES (1, ?)
        ON CONFLICT (id) DO UPDATE SET state = excluded.state`,
@@ -207,6 +268,10 @@ export function openStore(filename) {
       dirty.deleted.size === 0 &&
       dirty.mutations.size === 0 &&
       dirty.blobs.size === 0 &&
+      dirty.jobs.size === 0 &&
+      dirty.tickets.size === 0 &&
+      dirty.userEvents.length === 0 &&
+      dirty.feeds.size === 0 &&
       !dirty.notifications
     ) {
       return;
@@ -251,6 +316,21 @@ export function openStore(filename) {
         const value = mutationById(id);
         if (value !== undefined) q.insertMutation.run(id, JSON.stringify(value), Date.now());
       }
+      for (const id of dirty.jobs) {
+        const job = jobById(id);
+        if (job) q.upsertJob.run(id, JSON.stringify(job), Date.now());
+      }
+      for (const [key, op] of dirty.tickets) {
+        const value = ticketByKey(key);
+        if (op === "put" && value) q.upsertTicket.run(key, JSON.stringify(value), value.until);
+        else q.deleteTicket.run(key);
+      }
+      for (const e of dirty.userEvents) q.insertUserEvent.run(e.user, e.seq, e.frame);
+      for (const user of dirty.feeds) {
+        const from = feedFrom(user);
+        q.upsertFeed.run(user, from);
+        q.trimUserEvents.run(user, from);
+      }
       const inboxWrites = [];
       let restWrite;
       if (dirty.notifications) {
@@ -282,7 +362,18 @@ export function openStore(filename) {
     dirty.cards.clear();
     dirty.mutations.clear();
     dirty.blobs.clear();
+    dirty.jobs.clear();
+    dirty.tickets.clear();
+    dirty.userEvents.length = 0;
+    dirty.feeds.clear();
     dirty.notifications = false;
+  }
+
+  /** Drops push mutations past the replay window and expired stream tickets. */
+  function prune() {
+    pruneTickets();
+    flush();
+    pruneMutations();
   }
 
   /** Drops push mutations past the replay window, in the database and the engine. */
@@ -297,6 +388,7 @@ export function openStore(filename) {
     db,
     flush,
     pruneMutations,
+    prune,
     close: () => db.close(),
     loaded: { workspaces: wsRows.length, cards: cardCount },
   };

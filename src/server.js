@@ -43,7 +43,7 @@ export function createApi({
       } else res.destroy();
     });
   });
-  const prune = setInterval(() => store.pruneMutations(), 3_600_000);
+  const prune = setInterval(() => store.prune(), 3_600_000);
   prune.unref();
   server.once("close", () => {
     clearInterval(prune);

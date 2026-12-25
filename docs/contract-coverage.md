@@ -30,7 +30,7 @@ and event in [contract/asyncapi.yaml](../contract/asyncapi.yaml), vendored from 
 | capabilities | `getCapabilities` | GET `/capabilities` | L0 | any | implemented | implemented |  |
 | document | `getDocument` | GET `/workspaces/{ws}/document` | L0 | any | implemented | implemented | weak `If-None-Match` list match; `*` does not 304 |
 | document | `putDocument` | PUT `/workspaces/{ws}/document` | L0 | any | implemented | implemented | at L1+ derives records, tombstones dropped cards, `workspace.reset` |
-| workspaces | `listWorkspaces` | GET `/workspaces` | L1 | any | missing (501) | implemented | single page (`next: null`) |
+| workspaces | `listWorkspaces` | GET `/workspaces` | L1 | any | missing (501) | implemented | keyset pages by workspace id (`limit` default 200, at most `maxPullLimit`) |
 | workspaces | `createWorkspace` | POST `/workspaces` | L1 | any | missing (501) | implemented |  |
 | workspaces | `getWorkspace` | GET `/workspaces/{ws}` | L1 | any | missing (501) | implemented |  |
 | workspaces | `deleteWorkspace` | DELETE `/workspaces/{ws}` | L1 | any | missing (501) | implemented |  |
@@ -46,7 +46,7 @@ and event in [contract/asyncapi.yaml](../contract/asyncapi.yaml), vendored from 
 | sync | `syncPull` | GET `/workspaces/{ws}/sync/pull` | L2 | any | missing (501) | implemented |  |
 | sync | `syncPush` | POST `/workspaces/{ws}/sync/push` | L2 | any | missing (501) | implemented |  |
 | sync | `syncStream` | GET `/workspaces/{ws}/sync/stream` | L3 | any | missing (501) | implemented | SSE, `Last-Event-ID` / `lastEventId` resume, tickets |
-| sync | `createStreamTicket` | POST `/workspaces/{ws}/sync/stream-ticket` | L3 · streamTicket | any | missing (501) | implemented |  |
+| sync | `createStreamTicket` | POST `/workspaces/{ws}/sync/stream-ticket` | L3 · streamTicket | any | missing (501) | implemented | single use, 60 s, saved hashed in SQLite |
 | share | `getEffectivePermissions` | GET `/workspaces/{ws}/cards/{id}/permissions` | L4 | bearer | missing (501) | implemented |  |
 | share | `listGrants` | GET `/workspaces/{ws}/cards/{id}/grants` | L4 | bearer | missing (501) | implemented |  |
 | share | `createGrant` | POST `/workspaces/{ws}/cards/{id}/grants` | L4 | bearer | missing (501) | implemented |  |
@@ -60,7 +60,7 @@ and event in [contract/asyncapi.yaml](../contract/asyncapi.yaml), vendored from 
 | transfer | `exportWorkspace` | GET `/workspaces/{ws}/export` | L0 · export | any | missing (501) | implemented |  |
 | transfer | `importWorkspace` | POST `/workspaces/{ws}/import` | L0 · import | any | missing (501) | implemented |  |
 | assistant | `createAssistantTurn` | POST `/workspaces/{ws}/assistant/turns` | L0 · assistant | any | missing (501) | partial | relay to `API_ASSISTANT_UPSTREAM` (e.g. contract/dev/assistant.mjs) or scripted turns (`API_ASSISTANT_SCRIPT`); 501 when neither is set |
-| transfer | `getJob` | GET `/jobs/{id}` | L0 · importAsync | any | missing (501) | implemented | jobs are in memory; a restart forgets finished jobs |
+| transfer | `getJob` | GET `/jobs/{id}` | L0 · importAsync | any | missing (501) | implemented | jobs saved in SQLite for 7 days; one a restart interrupted reads `failed` |
 | identity | `getMe` | GET `/me` | L0 | bearer | missing (501) | implemented | bearer auth only (501 anonymous) |
 | identity | `listPeople` | GET `/workspaces/{ws}/people` | L4 | bearer | missing (501) | implemented | users file + groups |
 | activity | `listActivity` | GET `/workspaces/{ws}/activity` | L1 · activity | bearer | missing (501) | implemented |  |
@@ -70,8 +70,8 @@ and event in [contract/asyncapi.yaml](../contract/asyncapi.yaml), vendored from 
 | notifications | `createNotification` | POST `/workspaces/{ws}/notifications` | L0 · notifications | bearer | missing (501) | implemented |  |
 | notifications | `listScheduledNotifications` | GET `/workspaces/{ws}/notifications/scheduled` | L0 · notifications | bearer | missing (501) | implemented |  |
 | notifications | `cancelScheduledNotification` | DELETE `/workspaces/{ws}/notifications/scheduled/{key}` | L0 · notifications | bearer | missing (501) | implemented |  |
-| notifications | `userStream` | GET `/me/stream` | L0 · notifications | bearer | missing (501) | implemented | SSE, replay of the last 1000 events per user, else `user.reset` |
-| notifications | `createUserStreamTicket` | POST `/me/stream-ticket` | L0 · notifications | bearer | missing (501) | implemented |  |
+| notifications | `userStream` | GET `/me/stream` | L0 · notifications | bearer | missing (501) | implemented | SSE, replay of the last 1000 events per user (saved in SQLite, so across restarts), else `user.reset` |
+| notifications | `createUserStreamTicket` | POST `/me/stream-ticket` | L0 · notifications | bearer | missing (501) | implemented | as createStreamTicket |
 | notifications | `listChannels` | GET `/me/notification-channels` | L0 · notifications | bearer | missing (501) | implemented |  |
 | notifications | `createChannel` | POST `/me/notification-channels` | L0 · notifications | bearer | missing (501) | implemented |  |
 | notifications | `updateChannel` | PATCH `/me/notification-channels/{channelId}` | L0 · notifications | bearer | missing (501) | implemented |  |
@@ -125,4 +125,3 @@ and event in [contract/asyncapi.yaml](../contract/asyncapi.yaml), vendored from 
 - OAuth notification connectors (`connect: oauth`) and email channels: none is declared, so
   clients never offer them.
 - Model access for `createAssistantTurn`: relayed to a separate assistant server.
-- Import jobs, stream tickets and the per-user stream replay buffer are kept in memory only.

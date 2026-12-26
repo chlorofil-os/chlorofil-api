@@ -38,7 +38,8 @@ test("workspaces: create is idempotent, list, get and delete", async (t) => {
   assert.equal(got.json.title, "One");
   assert.equal((await call("DELETE", `/workspaces/${id}`, { headers: { "If-Match": '"stale"' } })).status, 412);
   assert.equal((await call("DELETE", `/workspaces/${id}`)).status, 204);
-  assert.equal((await call("GET", `/workspaces/${id}`)).status, 404);
+  const gone = await call("GET", `/workspaces/${id}`);
+  assert.deepEqual([gone.status, gone.json.type], [410, "urn:chlorofil:problem:workspace-gone"]);
   assert.equal((await call("PUT", `/workspaces/${id}`, { body: {} })).status, 405);
 });
 

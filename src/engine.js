@@ -4,13 +4,13 @@
  *
  * Derived from the ChloroFilOS contract fake (chlorofil `contract/fake/server.mjs`, 655d736, with
  * the structured assistant turns of 2048e402) by way of the chlorofil-collab engine, whose
- * persistence hooks it keeps; tenants and members ported from the fake of 0.7.0 (76ec0424).
- * Differences from the fake:
+ * persistence hooks it keeps; tenants, members, directory events and `workspace-gone` ported from
+ * the fake of 0.7.0 (76ec0424). Differences from the fake:
  * - configuration from `API_*` environment variables, not argv (`flag`);
  * - revisions and checkpoints are stable across restarts (`BOOT` is fixed, counters persisted);
  * - identity comes from src/auth.js (`req.apiUser`, the `directory` hooks), not `Bearer user:<name>`;
  *   without a users file the server is anonymous (`auth: none`), which leaves out L4, `activity`,
- *   `notifications` and `GET /me` (they need an auth scheme other than `none`);
+ *   `notifications`, `directoryEvents` and `GET /me` (they need an auth scheme other than `none`);
  * - every write marks what it changed in `dirty`, and `handle` flushes it before answering;
  *   timers (scheduled notifications, held deliveries) flush through `afterBackground`;
  * - deliveries go to the transport src/delivery.js installs (signed webhooks), not a log;
@@ -18,7 +18,11 @@
  *   listening server;
  * - tenants are not `acme` and `globex` but the users file's (`provisionTenants`) and
  *   DEFAULT_TENANT, which holds workspaces saved before tenants and users the file puts in none;
- *   the caller of a server without auth is admin of every tenant.
+ *   the caller of a server without auth is admin of every tenant;
+ * - a root retitled by any write (patch, push, document, import) re-lists the tenant; a tenant
+ *   role change also sends `membership.changed` for each root whose role it changed, a root link
+ *   redeemed or revoked one to its users; a deleted workspace's open sync streams end, so their
+ *   clients reconnect into 410 `workspace-gone`.
  */
 import { createHash, createHmac, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -71,7 +75,7 @@ const ASSISTANT_UPSTREAM = (process.env.API_ASSISTANT_UPSTREAM ?? "").replace(/\
  */
 const FEATURES = flag(
   "features",
-  `import,importAsync,export,history${BEARER ? ",activity,notifications,tenantCreate" : ""}${process.env.API_ASSISTANT_SCRIPT || ASSISTANT_UPSTREAM ? ",assistant" : ""}`,
+  `import,importAsync,export,history${BEARER ? ",activity,notifications,directoryEvents,tenantCreate" : ""}${process.env.API_ASSISTANT_SCRIPT || ASSISTANT_UPSTREAM ? ",assistant" : ""}`,
 ).split(",").filter(Boolean);
 const IMPORT = FEATURES.includes("import");
 /** `--features export`: `GET …/export`. */
@@ -88,10 +92,18 @@ const HISTORY = FEATURES.includes("history") && LEVELS.includes("L1");
 /** `limits.historyRetentionSeconds` with feature history; versions past 10000 per workspace drop. */
 const HISTORY_RETENTION = 2592000;
 const MAX_VERSIONS = 10000;
+/** `--features directoryEvents` (needs bearer auth): `directory.changed`, `membership.changed` on `GET /me/stream`. */
+const DIRECTORY_EVENTS = FEATURES.includes("directoryEvents") && BEARER;
+/** `GET /me/stream` and its tickets: with `notifications` or `directoryEvents`. */
+const USER_STREAM = NOTIFICATIONS || DIRECTORY_EVENTS;
 /** `--features tenantCreate` (needs L1): `POST /tenants`; without it tenants come from the users file. */
 const TENANT_CREATE = FEATURES.includes("tenantCreate") && LEVELS.includes("L1");
-if ((FEATURES.includes("activity") && !ACTIVITY) || (FEATURES.includes("notifications") && !NOTIFICATIONS)) {
-  console.error("api: activity needs L1 and bearer auth, notifications bearer auth (API_USERS_FILE)");
+if (
+  (FEATURES.includes("activity") && !ACTIVITY) ||
+  (FEATURES.includes("notifications") && !NOTIFICATIONS) ||
+  (FEATURES.includes("directoryEvents") && !DIRECTORY_EVENTS)
+) {
+  console.error("api: activity needs L1 and bearer auth, notifications and directoryEvents bearer auth (API_USERS_FILE)");
 }
 const SCRIPT_FILE = flag("assistant-script", null);
 /** The assistant's scripted turns (`--assistant-script`); the next one to answer. */
@@ -138,8 +150,9 @@ const now = () => new Date().toISOString();
 /**
  * What writes changed since the last flush (src/store.js): card records by workspace, workspaces
  * whose other state (meta, grants, links, schemas, scheduled, ui) may have changed, deleted
- * workspaces, tenants and their members, push mutations to remember. `handle` flushes after every
- * request; background work (a scheduled notification's timer) calls `afterBackground`.
+ * workspaces (their ids stay taken), tenants and their members, push mutations to remember.
+ * `handle` flushes after every request; background work (a scheduled notification's timer) calls
+ * `afterBackground`.
  */
 export const dirty = {
   cards: new Map(),
@@ -213,7 +226,7 @@ const workspaces = new Map();
 /**
  * @typedef {{ id: string, tenantId: string, records: Map<string, any>, seqs: Map<string, number>,
  *   seq: number,
- *   streams: Set<{ res: import("node:http").ServerResponse, user: string | null }>,
+ *   streams: Set<{ res: import("node:http").ServerResponse, user: string | null, ping: any }>,
  *   docRev: string | null, ui: any, createdAt: string, updatedAt: string,
  *   schemas: { rev: string, info: any }, grants: Map<string, any>, links: Map<string, any>,
  *   redeemed: Map<string, Set<string>>, activity: any[], scheduled: Map<string, any>,
@@ -454,7 +467,8 @@ let writerCaller = undefined;
  * Writes `input` to card `id` (new rev) unless nothing changed. Stamps in `input` are ignored
  * (read-only on the wire): `createdAt` / `createdBy` are kept from a live prior record, else now
  * and the writer; `updatedAt` / `updatedBy` are now and the writer. `stamps` (document mode, where
- * meta rides each node as the client stamped it) sets them instead.
+ * meta rides each node as the client stamped it) sets them instead. A new root title, by whatever
+ * write (patch, push, document, import), re-lists the tenant (`directory.changed`).
  */
 function writeRecord(ws, id, input, stamps) {
   const fields = { ...input };
@@ -489,6 +503,7 @@ function writeRecord(ws, id, input, stamps) {
   for (const k of Object.keys(record)) if (record[k] === undefined) delete record[k];
   ws.records.set(id, record);
   changed(ws, record, prior);
+  if (id === "root" && live && prior.title !== record.title) notifyDirectory(ws.tenantId, ws);
   return record;
 }
 
@@ -970,6 +985,7 @@ function capabilities() {
       activity: ACTIVITY,
       notifications: NOTIFICATIONS,
       history: HISTORY,
+      directoryEvents: DIRECTORY_EVENTS,
       tenantCreate: TENANT_CREATE,
     },
     auth: BEARER ? [{ type: "bearer" }] : [{ type: "none" }],
@@ -1069,6 +1085,7 @@ function putDocument(req, wsId, doc, user) {
   ws.ui = doc.ui;
   touch(ws);
   if (exists) appendActivity(ws, user, writes, doc.meta, doc.meta ? undefined : "replace");
+  else notifyDirectory(ws.tenantId, ws);
   return {
     status: exists ? 200 : 201,
     body: { rev: ws.docRev },
@@ -1093,7 +1110,7 @@ function importWorkspace(req, wsId, file, user) {
   if (bad) throw invalid(...bad);
   const expected = ws.docRev;
   const apply = () => {
-    if (workspaces.get(wsId) !== ws) throw problem(404, "not-found", "Workspace not found");
+    if (workspaces.get(wsId) !== ws) throw problem(410, "workspace-gone", "Workspace deleted");
     if (ws.docRev !== expected) {
       throw problem(412, "precondition-failed", "Resource changed", { currentRev: ws.docRev });
     }
@@ -1179,7 +1196,7 @@ function exportWorkspace(wsId, user) {
 /**
  * `POST /workspaces`: a workspace with an empty root of type `rootType` (default `container`,
  * decision 298) in tenant `tenantId`, else the caller's only tenant. Idempotent on `id` for the
- * same title, tenant and root type.
+ * same title, tenant and root type; a deleted workspace's id stays taken (409, decision 311).
  */
 function createWorkspace(body, user) {
   if (!body || !UUID.test(body.id ?? "")) throw invalid("/id", "id must be a UUID");
@@ -1190,6 +1207,7 @@ function createWorkspace(body, user) {
   if (typeof rootType !== "string" || chars(rootType) < 1 || chars(rootType) > 64) {
     throw invalid("/rootType", "rootType must be a string of 1 to 64 characters");
   }
+  if (goneWorkspaces.has(body.id)) throw problem(409, "id-conflict", "A deleted workspace had this id");
   const tenantId = tenantForCreate(body.tenantId, user);
   const existing = workspaces.get(body.id);
   if (existing?.records.has("root")) {
@@ -1211,6 +1229,7 @@ function createWorkspace(body, user) {
     capabilities: { canDelete: false, canResize: false, canMove: false },
   });
   touch(ws);
+  notifyDirectory(ws.tenantId, ws);
   return {
     status: 201,
     body: workspaceView(ws, user),
@@ -1218,6 +1237,11 @@ function createWorkspace(body, user) {
   };
 }
 
+/**
+ * `DELETE /workspaces/{ws}`: tombstones every card (the open sync streams get them, then end), and
+ * from now on every `/workspaces/{ws}…` call is 410 `workspace-gone` (decision 300). Re-lists the
+ * tenant for its members and everyone who had access.
+ */
 function deleteWorkspace(req, wsId, user) {
   requireLevel("L1", "deleteWorkspace");
   const ws = workspaceOr404(wsId);
@@ -1237,9 +1261,16 @@ function deleteWorkspace(req, wsId, user) {
   }
   for (const pending of ws.scheduled.values()) clearTimeout(pending.timer);
   ws.scheduled.clear();
+  for (const entry of ws.streams) {
+    clearInterval(entry.ping);
+    entry.res.end();
+  }
+  ws.streams.clear();
   workspaces.delete(wsId);
+  goneWorkspaces.add(wsId);
   dirty.deleted.add(wsId);
   for (const key of [...blobs.keys()]) if (key.startsWith(`${wsId}/`)) blobs.delete(key);
+  notifyDirectory(ws.tenantId, ws);
   return { status: 204 };
 }
 
@@ -1729,11 +1760,10 @@ function stream(req, res, ws, url, headerUser) {
       }
     }
   }
-  const entry = { res, user };
+  const entry = { res, user, ping: setInterval(() => res.write(": ping\n\n"), 15000) };
   ws.streams.add(entry);
-  const ping = setInterval(() => res.write(": ping\n\n"), 15000);
   req.on("close", () => {
-    clearInterval(ping);
+    clearInterval(entry.ping);
     ws.streams.delete(entry);
   });
   return { status: 200, streaming: true };
@@ -1816,7 +1846,10 @@ function createGrant(ws, user, id, body) {
     if (existing.role !== body.role && lastOwner(ws, existing)) throw LAST_OWNER();
     const changedRole = existing.role !== body.role;
     existing.role = body.role;
-    if (changedRole) notifyGrant(ws, user, existing);
+    if (changedRole) {
+      notifyGrant(ws, user, existing);
+      notifyRootGrant(ws, existing);
+    }
     return { status: 201, body: existing };
   }
   const grant = {
@@ -1833,6 +1866,7 @@ function createGrant(ws, user, id, body) {
   };
   ws.grants.set(grant.id, grant);
   notifyGrant(ws, user, grant);
+  notifyRootGrant(ws, grant);
   return { status: 201, body: grant };
 }
 
@@ -1843,6 +1877,7 @@ function deleteGrant(ws, user, id, grantId) {
   if (!grant || grant.cardId !== id) throw problem(404, "not-found", "Grant not found");
   if (lastOwner(ws, grant)) throw LAST_OWNER();
   ws.grants.delete(grantId);
+  notifyRootGrant(ws, grant);
   return { status: 204 };
 }
 
@@ -1885,6 +1920,9 @@ function revokeLink(ws, user, id, linkId) {
   ws.links.delete(linkId);
   linkTokens.delete(link.token);
   revokedTokens.add(link.token);
+  if (link.cardId === "root") {
+    for (const [u, linkIds] of ws.redeemed) if (linkIds.has(linkId)) notifyMembership(u, ws.tenantId, ws);
+  }
   return { status: 204 };
 }
 
@@ -1902,6 +1940,7 @@ function redeemLink(user, token) {
   mine.add(link.id);
   ws.redeemed.set(user, mine);
   markWorkspace(ws.id);
+  if (first && link.cardId === "root") notifyMembership(user, ws.tenantId, ws);
   if (first && link.createdBy && link.createdBy !== user) {
     const title = ws.records.get(link.cardId)?.title ?? "a card";
     deliver(ws, user, { kind: "link.redeemed", level: "info", text: `${nameOf(user)} opened your link to ${title}`, cardId: link.cardId }, [link.createdBy]);
@@ -2600,6 +2639,10 @@ function requireNotifications() {
   if (!NOTIFICATIONS) throw notImplemented("Feature notifications");
 }
 
+function requireUserStream() {
+  if (!USER_STREAM) throw notImplemented("Features notifications and directoryEvents");
+}
+
 function listNotifications(user, url) {
   requireNotifications();
   const unreadOnly = url.searchParams.get("unread");
@@ -2772,12 +2815,13 @@ function deleteWatch(user, id) {
 }
 
 /**
- * `GET /me/stream`: the user's notification and watch events. With `Last-Event-ID` / `lastEventId`
- * every kept event after it is replayed first; a position not from this boot, past the head or
- * older than the kept feed gets one `user.reset` (id = the head) instead.
+ * `GET /me/stream` (feature `notifications` or `directoryEvents`): the user's notification, watch
+ * and directory events. With `Last-Event-ID` / `lastEventId` every kept event after it is replayed
+ * first; a position not from this boot, past the head or older than the kept feed gets one
+ * `user.reset` (id = the head) instead.
  */
 function userStream(req, res, url, headerUser) {
-  requireNotifications();
+  requireUserStream();
   const ticket = url.searchParams.get("ticket");
   let user = headerUser;
   if (ticket !== null) {
@@ -3299,6 +3343,8 @@ const TENANT_ROLES = ["member", "admin"];
 let tenantSeq = 0;
 /** Users put in a tenant once already: one removed from every tenant does not join DEFAULT_TENANT again. */
 const provisioned = new Set();
+/** Ids of deleted workspaces, kept for good: every `/workspaces/{ws}…` call on one is 410 `workspace-gone`. */
+const goneWorkspaces = new Set();
 
 /** A new tenant named `name`, without members. */
 function addTenant(id, name) {
@@ -3409,6 +3455,49 @@ function segment(raw) {
   }
 }
 
+/**
+ * `directory.changed` to the tenant's members and everyone with access to `ws` (decision 311);
+ * not to invites, addresses no user has yet.
+ */
+function notifyDirectory(tenantId, ws) {
+  if (!DIRECTORY_EVENTS) return;
+  const users = new Set();
+  for (const [id, member] of tenants.get(tenantId)?.members ?? []) if (member.email === undefined) users.add(id);
+  if (ws) for (const u of usersWithAccess(ws)) users.add(u);
+  for (const u of users) sendUserEvent(u, "directory.changed", { tenantId });
+}
+
+/** `membership.changed` to `user`: their root role in `ws`, or without `ws` their tenant role. */
+function notifyMembership(user, tenantId, ws) {
+  if (!DIRECTORY_EVENTS || !user) return;
+  const role = ws ? roleOf(ws, user, "root") : tenantRole(tenantId, user);
+  sendUserEvent(user, "membership.changed", { ...(ws ? { workspaceId: ws.id } : {}), tenantId, role });
+}
+
+/** After a grant on `ws`'s root changed: `membership.changed` to every user the grant names. */
+function notifyRootGrant(ws, grant) {
+  if (grant.cardId !== "root") return;
+  for (const u of usersOfPrincipal(grant.principal)) notifyMembership(u, ws.tenantId, ws);
+}
+
+/**
+ * Runs `change` to `userId`'s membership of `tenant`, then sends them `membership.changed` for
+ * their tenant role and for each of the tenant's workspaces whose root role it changed (an admin
+ * holds owner on every root, decision 249). An invite gets none.
+ */
+function memberChange(tenant, userId, change) {
+  const invite = () => tenant.members.get(userId)?.email !== undefined;
+  if (!DIRECTORY_EVENTS || invite()) return change();
+  const roots = [...workspaces.values()].filter((ws) => ws.tenantId === tenant.id);
+  const before = roots.map((ws) => roleOf(ws, userId, "root"));
+  change();
+  if (invite()) return;
+  notifyMembership(userId, tenant.id);
+  roots.forEach((ws, i) => {
+    if (roleOf(ws, userId, "root") !== before[i]) notifyMembership(userId, tenant.id, ws);
+  });
+}
+
 /** `?limit=`: default 200, at most `limits.maxPullLimit`; 400 when not an integer ≥ 1. */
 function pageLimit(url) {
   const raw = url.searchParams.get("limit");
@@ -3453,6 +3542,7 @@ function createTenant(user, body) {
   if (!isTenantName(body)) throw invalid("/name", "name must be a string of 1 to 200 characters");
   const tenant = addTenant(randomUUID(), body.name);
   if (user) setMember(tenant, user, "admin");
+  notifyMembership(user, tenant.id);
   return {
     status: 201,
     body: tenantView(tenant, user),
@@ -3481,6 +3571,7 @@ function updateTenant(req, id, body, user) {
     tenant.name = body.name;
     tenant.rev = nextRev();
     dirty.tenants.add(tenant.id);
+    notifyDirectory(tenant.id);
   }
   return { status: 200, body: tenantView(tenant, user), headers: { ETag: quoted(tenant.rev) } };
 }
@@ -3529,7 +3620,8 @@ function addTenantMember(id, user, body) {
   const existing = tenant.members.get(userId);
   if (existing?.role === "admin" && body.role !== "admin" && admins(tenant) === 1) throw LAST_ADMIN();
   if (existing?.role !== body.role) {
-    setMember(tenant, userId, body.role, known === undefined ? principal.email : undefined);
+    const email = known === undefined ? principal.email : undefined;
+    memberChange(tenant, userId, () => setMember(tenant, userId, body.role, email));
   }
   return { status: 201, body: memberView(tenant, userId) };
 }
@@ -3546,7 +3638,7 @@ function updateTenantMember(req, id, userId, body, user) {
   const member = tenant.members.get(userId);
   if (!member) throw problem(404, "not-found", "Member not found");
   if (member.role === "admin" && body.role !== "admin" && admins(tenant) === 1) throw LAST_ADMIN();
-  if (member.role !== body.role) setMember(tenant, userId, body.role);
+  if (member.role !== body.role) memberChange(tenant, userId, () => setMember(tenant, userId, body.role));
   return { status: 200, body: memberView(tenant, userId) };
 }
 
@@ -3561,18 +3653,20 @@ function removeTenantMember(id, userId, user) {
   const member = tenant.members.get(userId);
   if (!member) throw problem(404, "not-found", "Member not found");
   if (member.role === "admin" && admins(tenant) === 1) throw LAST_ADMIN();
-  tenant.members.delete(userId);
-  markMember(tenant.id, userId);
-  for (const ws of workspaces.values()) {
-    if (ws.tenantId !== tenant.id) continue;
-    for (const [grantId, g] of ws.grants) {
-      if (g.principal.kind === "user" && g.principal.id === userId) {
-        ws.grants.delete(grantId);
-        markWorkspace(ws.id);
+  memberChange(tenant, userId, () => {
+    tenant.members.delete(userId);
+    markMember(tenant.id, userId);
+    for (const ws of workspaces.values()) {
+      if (ws.tenantId !== tenant.id) continue;
+      for (const [grantId, g] of ws.grants) {
+        if (g.principal.kind === "user" && g.principal.id === userId) {
+          ws.grants.delete(grantId);
+          markWorkspace(ws.id);
+        }
       }
+      if (ws.redeemed.delete(userId)) markWorkspace(ws.id);
     }
-    if (ws.redeemed.delete(userId)) markWorkspace(ws.id);
-  }
+  });
   return { status: 204 };
 }
 
@@ -3693,7 +3787,7 @@ const ROUTES = [
   ["GET", /^\/workspaces\/([^/]+)\/notifications\/scheduled$/, (c) => listScheduled(workspaceOr404(c.m[1]), c.user, c.url)],
   ["DELETE", /^\/workspaces\/([^/]+)\/notifications\/scheduled\/([^/]+)$/, (c) => cancelScheduled(workspaceOr404(c.m[1]), c.user, decodeURIComponent(c.m[2]), c.url)],
   ["GET", /^\/me\/stream$/, (c) => userStream(c.req, c.res, c.url, c.user)],
-  ["POST", /^\/me\/stream-ticket$/, (c) => (requireNotifications(), streamTicket(c.user))],
+  ["POST", /^\/me\/stream-ticket$/, (c) => (requireUserStream(), streamTicket(c.user))],
   ["POST", /^\/me\/notification-channels\/connect\/([^/]+)$/, (c) => connectChannel(c.req, c.user, decodeURIComponent(c.m[1]), c.body)],
   ["GET", /^\/me\/notification-channels$/, (c) => (requireNotifications(), { status: 200, body: { items: channelsOf(c.user).map(listedChannel) } })],
   ["POST", /^\/me\/notification-channels$/, (c) => createChannel(c.user, c.body)],
@@ -3762,6 +3856,8 @@ export async function handle(req, res) {
       throw problem(401, "unauthenticated", "Sign in required");
     }
     if (user) knownUsers.add(user);
+    const wsPath = /^\/workspaces\/([^/]+)(\/|$)/.exec(url.pathname);
+    if (wsPath && goneWorkspaces.has(segment(wsPath[1]))) throw problem(410, "workspace-gone", "Workspace deleted");
     const repeated = [...url.searchParams.keys()].find(
       (k, i, keys) => keys.indexOf(k) !== i,
     );
@@ -3878,6 +3974,11 @@ export function restoreServerState(state) {
 
 /** Tenant `id` in memory, else undefined (src/store.js). */
 export const tenantById = (id) => tenants.get(id);
+
+/** Restores a deleted workspace's id (boot): it stays 410 `workspace-gone`. */
+export function restoreGone(id) {
+  goneWorkspaces.add(id);
+}
 
 /** Restores one tenant (boot, in creation order) with its members `{ userId, role, addedAt, email? }`. */
 export function restoreTenant(row, members) {

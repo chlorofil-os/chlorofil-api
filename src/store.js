@@ -20,6 +20,7 @@ import {
   pruneTickets,
   restoreBlob,
   restoreFeed,
+  restoreGone,
   restoreJob,
   restoreMutation,
   restoreNotificationState,
@@ -135,6 +136,10 @@ CREATE TABLE IF NOT EXISTS tenant_members (
   email TEXT,
   PRIMARY KEY (tenant_id, user_id)
 ) STRICT;
+CREATE TABLE IF NOT EXISTS deleted_workspaces (
+  id TEXT PRIMARY KEY,
+  deleted_at TEXT NOT NULL
+) STRICT;
 `;
 
 /**
@@ -163,6 +168,8 @@ export function openStore(filename) {
     const row = { id: t.id, seq: Number(t.seq), name: t.name, rev: t.rev, createdAt: t.created_at };
     restoreTenant({ ...row, file: t.file === null ? undefined : JSON.parse(t.file) }, members);
   }
+
+  for (const { id } of db.prepare("SELECT id FROM deleted_workspaces").all()) restoreGone(id);
 
   const cardsOf = db.prepare("SELECT record, seq, parent_id FROM cards WHERE workspace_id = ?");
   const versionsOf = db.prepare("SELECT version FROM card_versions WHERE workspace_id = ? ORDER BY n");
@@ -226,6 +233,7 @@ export function openStore(filename) {
 
   const q = {
     deleteWorkspace: db.prepare("DELETE FROM workspaces WHERE id = ?"),
+    insertGone: db.prepare("INSERT INTO deleted_workspaces (id, deleted_at) VALUES (?, ?) ON CONFLICT (id) DO NOTHING"),
     upsertWorkspace: db.prepare(
       `INSERT INTO workspaces (id, meta, saved_at) VALUES (?, ?, ?)
        ON CONFLICT (id) DO UPDATE SET meta = excluded.meta, saved_at = excluded.saved_at`,
@@ -333,7 +341,10 @@ export function openStore(filename) {
           else q.deleteMember.run(tenantId, userId);
         }
       }
-      for (const id of dirty.deleted) q.deleteWorkspace.run(id);
+      for (const id of dirty.deleted) {
+        q.deleteWorkspace.run(id);
+        q.insertGone.run(id, at);
+      }
       for (const id of dirty.workspaces) {
         const ws = workspaceById(id);
         if (ws) q.upsertWorkspace.run(id, JSON.stringify(workspaceMeta(ws)), at);

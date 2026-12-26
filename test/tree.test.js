@@ -1,7 +1,7 @@
 /** L1: workspaces, card CRUD, move, placement rules, schemas, history, export and import. */
 import assert from "node:assert/strict";
 import test from "node:test";
-import { start, uuid } from "./helpers.js";
+import { node, start, uuid } from "./helpers.js";
 
 const merge = "application/merge-patch+json";
 
@@ -177,4 +177,47 @@ test("listWorkspaces pages by cursor without repeats when workspaces change betw
   assert.equal(last.next, null);
   assert.equal((await call("GET", "/workspaces?limit=0")).status, 400);
   assert.equal((await call("GET", "/workspaces")).json.items.length, 4);
+});
+
+test("tiles: shape and spans per breakpoint ride the card; malformed tiles are 400 on every write", async (t) => {
+  const { call } = await start(t);
+  const ws = await workspace(call);
+  const base = `/workspaces/${ws}/cards`;
+  const tile = { cols: 2, rows: 1, shape: "pill", bp: { sm: { cols: 1, rows: 1 }, "wide-2": { cols: 4, rows: 2 } } };
+  const card = cardBody("root", { tile });
+  const created = await call("POST", base, { body: card });
+  assert.equal(created.status, 201, created.text);
+  assert.deepEqual(created.json.tile, tile);
+  const seventeen = Object.fromEntries(Array.from({ length: 17 }, (_, i) => [`b${i}`, { cols: 1, rows: 1 }]));
+  const bad = [
+    { cols: 2, rows: 1, shape: "star" },
+    { cols: 2, rows: 1, bp: { Small: { cols: 1, rows: 1 } } },
+    { cols: 2, rows: 1, bp: { sm: { cols: 7, rows: 1 } } },
+    { cols: 2, rows: 1, bp: { sm: { cols: 1, rows: 1, shape: "rect" } } },
+    { cols: 2, rows: 1, bp: seventeen },
+  ];
+  for (const each of bad) {
+    const res = await call("POST", base, { body: cardBody("root", { tile: each }) });
+    assert.deepEqual([res.status, res.json.errors[0].pointer], [400, "/tile"], JSON.stringify(each));
+  }
+  const patched = await call("PATCH", `${base}/${card.id}`, {
+    type: merge,
+    headers: { "If-Match": created.headers.get("etag") },
+    body: { tile: { cols: 1, rows: 1, shape: "circle" } },
+  });
+  assert.equal(patched.status, 200, patched.text);
+  assert.deepEqual(patched.json.tile, { ...tile, cols: 1, rows: 1, shape: "circle" });
+  const cleared = await call("PATCH", `${base}/${card.id}`, {
+    type: merge,
+    headers: { "If-Match": patched.headers.get("etag") },
+    body: { tile: null },
+  });
+  assert.equal(cleared.json.tile, undefined);
+
+  const tree = { id: "root", type: "container", title: "Tiles", autoTitle: false, data: {}, children: [node(uuid(), { tile: bad[0] })] };
+  const put = await call("PUT", `/workspaces/${uuid()}/document`, { headers: { "If-None-Match": "*" }, body: { tree } });
+  assert.equal(put.status, 400, put.text);
+  tree.children[0].tile = tile;
+  const good = await call("PUT", `/workspaces/${uuid()}/document`, { headers: { "If-None-Match": "*" }, body: { tree } });
+  assert.equal(good.status, 201, good.text);
 });

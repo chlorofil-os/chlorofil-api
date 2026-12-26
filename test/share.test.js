@@ -138,3 +138,47 @@ test("activity, notifications to the inbox and user stream, and card watches", a
   assert.equal((await call("POST", "/me/notification-channels/connect/slack", { user: "ben", body: { returnUrl: "https://app.example/" } })).status, 400);
   assert.equal(tokenOf("ben").length > 16, true);
 });
+
+test("notifications batch: one 400 for a malformed item, else a receipt or a problem per item in order", async (t) => {
+  const { call } = await server(t);
+  const ws = uuid();
+  await call("POST", "/workspaces", { body: { id: ws, title: "Team" }, user: "ana" });
+  await call("POST", `/workspaces/${ws}/cards/root/grants`, {
+    user: "ana",
+    body: { principal: { kind: "user", id: "ben" }, role: "editor" },
+  });
+  const batch = `/workspaces/${ws}/notifications/batch`;
+  const note = (extra) => ({ recipients: { principals: ["ben"] }, kind: "app.ping", level: "info", text: "Hi", ...extra });
+  const pings = async () => (await call("GET", "/me/notifications", { user: "ben" })).json.items.filter((n) => n.kind === "app.ping");
+
+  const bad = await call("POST", batch, { user: "ana", body: { items: [note(), note({ level: "loud" })] } });
+  assert.deepEqual([bad.status, bad.json.errors[0].pointer], [400, "/items/1/level"]);
+  assert.deepEqual(await pings(), []);
+  assert.equal((await call("POST", batch, { user: "ana", body: { items: [] } })).status, 400);
+  assert.equal((await call("POST", batch, { user: "ana", body: { items: [note()], more: 1 } })).status, 400);
+  assert.equal((await call("POST", batch, { user: "cy", body: { items: [note()] } })).status, 403);
+
+  const later = new Date(Date.now() + 3_600_000).toISOString();
+  const res = await call("POST", batch, {
+    user: "ana",
+    body: {
+      items: [
+        note({ text: "Now" }),
+        note({ deliverAt: later, key: "k1" }),
+        note({ recipients: { principals: ["cy"] } }),
+        note({ cardId: uuid() }),
+        note({ deliverAt: later, key: "k1", text: "Again" }),
+      ],
+    },
+  });
+  assert.equal(res.status, 200, res.text);
+  const [sent, scheduled, noAccess, noCard, replaced] = res.json.results;
+  assert.deepEqual(sent, { receipt: { status: "delivered", recipients: 1 } });
+  assert.deepEqual([scheduled.receipt.status, scheduled.receipt.key], ["scheduled", "k1"]);
+  assert.deepEqual([noAccess.problem.status, noAccess.problem.errors[0].pointer], [400, "/recipients/principals/0"]);
+  assert.deepEqual([noCard.problem.type, noCard.problem.status], ["urn:chlorofil:problem:not-found", 404]);
+  assert.deepEqual([replaced.receipt.key, replaced.receipt.replaced], ["k1", true]);
+  const pending = (await call("GET", `/workspaces/${ws}/notifications/scheduled`, { user: "ana" })).json.items;
+  assert.deepEqual(pending.map((p) => p.text), ["Again"]);
+  assert.deepEqual((await pings()).map((n) => n.text), ["Now"]);
+});

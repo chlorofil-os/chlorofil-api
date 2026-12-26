@@ -678,12 +678,28 @@ function binnedProblem(binned) {
   return extra ? `binned.${extra} is not allowed` : null;
 }
 
-/** Why `tile` is not a contract `TileSpan` ({ cols, rows }, integers 1–6), or null. */
+const TILE_SHAPES = ["rect", "circle", "pill", "hexagon"];
+const BREAKPOINT = /^[a-z][a-z0-9-]{0,31}$/;
+
+/**
+ * Why `tile` is not a contract `TileSpan` ({ cols, rows } integers 1–6, `shape` one of the tile
+ * shapes, `bp` at most 16 breakpoint names to spans; decisions 214, 257, 260), or null.
+ */
 function tileProblem(tile) {
   if (!isObject(tile)) return "tile is not an object";
   const axis = (n) => Number.isInteger(n) && n >= 1 && n <= 6;
+  const span = (s) => isObject(s) && axis(s.cols) && axis(s.rows) && Object.keys(s).length === 2;
   if (!axis(tile.cols) || !axis(tile.rows)) return "tile.cols and tile.rows must be integers 1–6";
-  const extra = Object.keys(tile).find((k) => k !== "cols" && k !== "rows");
+  if (tile.shape !== undefined && !TILE_SHAPES.includes(tile.shape)) {
+    return "tile.shape must be rect, circle, pill or hexagon";
+  }
+  if (tile.bp !== undefined) {
+    const spans = isObject(tile.bp) ? Object.entries(tile.bp) : null;
+    if (!spans || spans.length > 16 || !spans.every(([name, s]) => BREAKPOINT.test(name) && span(s))) {
+      return "tile.bp must map at most 16 breakpoint names to { cols, rows }";
+    }
+  }
+  const extra = Object.keys(tile).find((k) => !["cols", "rows", "shape", "bp"].includes(k));
   return extra ? `tile.${extra} is not allowed` : null;
 }
 
@@ -821,6 +837,8 @@ class Problem {
 }
 const problem = (status, slug, title, extra) => new Problem(status, slug, title, extra);
 const notImplemented = (what) => problem(501, "not-implemented", `${what} not implemented`);
+/** A `Problem` as the RFC 9457 body its response carries (also inside push, job and batch results). */
+const problemBody = (p) => ({ type: `urn:chlorofil:problem:${p.slug}`, title: p.title, status: p.status, ...p.extra });
 
 const CORS = {
   "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
@@ -840,12 +858,7 @@ function send(res, status, body, headers = {}) {
 }
 
 function sendProblem(res, p) {
-  send(
-    res,
-    p.status,
-    { type: `urn:chlorofil:problem:${p.slug}`, title: p.title, status: p.status, ...p.extra },
-    { "Content-Type": "application/problem+json", ...p.headers },
-  );
+  send(res, p.status, problemBody(p), { "Content-Type": "application/problem+json", ...p.headers });
 }
 
 /**
@@ -1153,7 +1166,7 @@ function startJob(user, work) {
     } catch (error) {
       const p = error instanceof Problem ? error : problem(500, "server-error", "Server error");
       if (p !== error) console.error(error);
-      job.problem = { type: `urn:chlorofil:problem:${p.slug}`, title: p.title, status: p.status, ...p.extra };
+      job.problem = problemBody(p);
       job.status = "failed";
     } finally {
       writer = null;
@@ -1589,10 +1602,7 @@ const sameContent = (record, fields) =>
  */
 function applyMutation(ws, m, user) {
   const { mutationId, baseRev = null, record } = m ?? {};
-  const reject = (p) => [
-    "rejected",
-    { mutationId, problem: { type: `urn:chlorofil:problem:${p.slug}`, title: p.title, status: p.status, ...p.extra } },
-  ];
+  const reject = (p) => ["rejected", { mutationId, problem: problemBody(p) }];
   if (!record || typeof record !== "object" || !CARD_ID.test(record.id ?? "")) {
     return reject(invalid("/record/id", "invalid id"));
   }
@@ -2596,6 +2606,36 @@ function createNotification(ws, user, body) {
       ...(previous ? { replaced: true } : {}),
     },
   };
+}
+
+/**
+ * `POST …/notifications/batch` (decision 306): the whole body is checked first (one 400 for any
+ * malformed item, and nothing is sent), then each item runs as `createNotification` in order, its
+ * refusal kept as that item's `problem`.
+ */
+function createNotifications(ws, user, body) {
+  if (!NOTIFICATIONS) throw notImplemented("Feature notifications");
+  if (!isObject(body)) throw invalid("", "body must be an object");
+  const extra = Object.keys(body).find((k) => k !== "items");
+  if (extra) throw invalid(`/${extra}`, `${extra} is not allowed`);
+  const { items } = body;
+  if (!Array.isArray(items) || items.length === 0 || items.length > 500) {
+    throw invalid("/items", "items must hold 1 to 500 notifications");
+  }
+  for (const [i, item] of items.entries()) {
+    const bad = notificationProblem(item);
+    if (bad) throw invalid(`/items/${i}${bad[0]}`, bad[1]);
+  }
+  if (!hasAccess(ws, user)) throw problem(403, "forbidden", "Not allowed");
+  const results = items.map((item) => {
+    try {
+      return { receipt: createNotification(ws, user, item).body };
+    } catch (error) {
+      if (!(error instanceof Problem)) throw error;
+      return { problem: problemBody(error) };
+    }
+  });
+  return { status: 200, body: { results } };
 }
 
 const listedScheduled = (p) => ({
@@ -3784,6 +3824,7 @@ const ROUTES = [
   ["POST", /^\/me\/watches$/, (c) => putWatch(c.user, c.body)],
   ["DELETE", /^\/me\/watches\/([^/]+)$/, (c) => deleteWatch(c.user, decodeURIComponent(c.m[1]))],
   ["POST", /^\/workspaces\/([^/]+)\/notifications$/, (c) => createNotification(workspaceOr404(c.m[1]), c.user, c.body)],
+  ["POST", /^\/workspaces\/([^/]+)\/notifications\/batch$/, (c) => createNotifications(workspaceOr404(c.m[1]), c.user, c.body)],
   ["GET", /^\/workspaces\/([^/]+)\/notifications\/scheduled$/, (c) => listScheduled(workspaceOr404(c.m[1]), c.user, c.url)],
   ["DELETE", /^\/workspaces\/([^/]+)\/notifications\/scheduled\/([^/]+)$/, (c) => cancelScheduled(workspaceOr404(c.m[1]), c.user, decodeURIComponent(c.m[2]), c.url)],
   ["GET", /^\/me\/stream$/, (c) => userStream(c.req, c.res, c.url, c.user)],

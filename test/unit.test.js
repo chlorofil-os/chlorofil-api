@@ -40,6 +40,37 @@ test("users file: hashed and plain tokens resolve; bad files are refused", async
   assert.throws(() => loadUsers(bad), /repeated/);
 });
 
+test("users file: tenants name members and roles; bad tenants are refused", async (t) => {
+  const dir = await tempDir(t);
+  const file = join(dir, "users.json");
+  const users = [
+    { id: "ana", token: "plain-token-for-ana" },
+    { id: "ben", token: "plain-token-for-ben" },
+  ];
+  await writeFile(
+    file,
+    JSON.stringify({ users, tenants: { acme: { name: "Acme", members: { ana: "admin", ben: "member" } }, "lab-2": {} } }),
+  );
+  const { tenants } = loadUsers(file);
+  assert.deepEqual([...tenants], [
+    ["acme", { name: "Acme", members: [["ana", "admin"], ["ben", "member"]] }],
+    ["lab-2", { members: [] }],
+  ]);
+  await writeFile(file, JSON.stringify({ users }));
+  assert.equal(loadUsers(file).tenants.size, 0);
+
+  const refused = async (tenantsValue, pattern) => {
+    await writeFile(file, JSON.stringify({ users, tenants: tenantsValue }));
+    assert.throws(() => loadUsers(file), pattern);
+  };
+  await refused([], /"tenants" must be an object/);
+  await refused({ "no spaces": {} }, /is not letters, digits/);
+  await refused({ acme: { name: "" } }, /name must be a string of 1 to 200/);
+  await refused({ acme: { members: ["ana"] } }, /members must be an object/);
+  await refused({ acme: { members: { zed: "admin" } } }, /names zed, who is not in "users"/);
+  await refused({ acme: { members: { ana: "owner" } } }, /must be member or admin/);
+});
+
 const hmac = (key, data) => createHmac("sha256", key).update(data).digest();
 
 /** RFC 8291 decryption as the user agent does it, written independently of the sender side. */

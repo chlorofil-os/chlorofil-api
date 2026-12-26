@@ -7,7 +7,7 @@
 import { createServer } from "node:http";
 import { createAuth, loadUsers } from "./auth.js";
 import { installTransport } from "./delivery.js";
-import { handle, setDirectory, setOriginPolicy } from "./engine.js";
+import { handle, provisionTenants, setDirectory, setOriginPolicy } from "./engine.js";
 import { openStore } from "./store.js";
 
 /**
@@ -18,17 +18,22 @@ const MAX_HEADER_BYTES = 64 * 1024;
 
 /**
  * Opens `filename`, loads it and returns an unstarted HTTP server. `usersFile` (API_USERS_FILE)
- * turns on bearer auth; `allowedOrigins` (API_ALLOWED_ORIGINS) are the browser origins granted
- * credentialed CORS.
+ * turns on bearer auth and may name tenants; `allowedOrigins` (API_ALLOWED_ORIGINS) are the
+ * browser origins granted credentialed CORS. The users file is read first, so a broken one stops
+ * the start before the database is touched; its tenants are applied (and workspaces saved before
+ * tenants moved into the default tenant) and saved before the server answers.
  */
 export function createApi({
   filename,
   usersFile = process.env.API_USERS_FILE,
   allowedOrigins = (process.env.API_ALLOWED_ORIGINS ?? "").split(","),
 } = {}) {
+  const users = usersFile ? loadUsers(usersFile) : null;
   const store = openStore(filename);
-  const auth = usersFile ? createAuth(loadUsers(usersFile)) : null;
+  const auth = users ? createAuth(users) : null;
   if (auth) setDirectory(auth.directory);
+  provisionTenants(users ? { users: [...users.users.keys()], tenants: users.tenants } : {});
+  store.flush();
   const origins = new Set(allowedOrigins.map((o) => o.trim()).filter(Boolean));
   setOriginPolicy((origin) => origins.has(origin));
   installTransport();

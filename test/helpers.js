@@ -17,11 +17,14 @@ export async function tempDir(t) {
   return dir;
 }
 
-/** Writes a users file with `ids` (token `token-<id>-0123456789`) and returns its path. */
-export async function usersFile(t, ids, groups = {}) {
+/**
+ * Writes a users file with `ids` (token `token-<id>-0123456789`), `groups` and, when given,
+ * `tenants`, and returns its path.
+ */
+export async function usersFile(t, ids, groups = {}, tenants = undefined) {
   const file = join(await tempDir(t), "users.json");
   const users = ids.map((id) => ({ id, name: id.toUpperCase(), email: `${id}@example.com`, token: tokenOf(id) }));
-  await writeFile(file, JSON.stringify({ users, groups }));
+  await writeFile(file, JSON.stringify({ users, groups, ...(tenants ? { tenants } : {}) }));
   return file;
 }
 

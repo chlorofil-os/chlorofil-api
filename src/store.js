@@ -24,11 +24,13 @@ import {
   restoreMutation,
   restoreNotificationState,
   restoreServerState,
+  restoreTenant,
   restoreTicket,
   restoreWorkspace,
   serverState,
   setBlobReader,
   setFlush,
+  tenantById,
   ticketByKey,
   workspaceById,
   workspaceMeta,
@@ -117,6 +119,22 @@ CREATE TABLE IF NOT EXISTS push_mutations (
   value TEXT NOT NULL,
   created_at INTEGER NOT NULL
 ) STRICT;
+CREATE TABLE IF NOT EXISTS tenants (
+  id TEXT PRIMARY KEY,
+  seq INTEGER NOT NULL,
+  name TEXT NOT NULL,
+  rev TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  file TEXT
+) STRICT;
+CREATE TABLE IF NOT EXISTS tenant_members (
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  user_id TEXT NOT NULL,
+  role TEXT NOT NULL CHECK (role IN ('member', 'admin')),
+  added_at TEXT NOT NULL,
+  email TEXT,
+  PRIMARY KEY (tenant_id, user_id)
+) STRICT;
 `;
 
 /**
@@ -133,6 +151,18 @@ export function openStore(filename) {
 
   const server = db.prepare("SELECT state FROM server_state").get();
   if (server) restoreServerState(JSON.parse(server.state));
+
+  const membersOf = db.prepare("SELECT user_id, role, added_at, email FROM tenant_members WHERE tenant_id = ?");
+  for (const t of db.prepare("SELECT id, seq, name, rev, created_at, file FROM tenants ORDER BY seq").all()) {
+    const members = membersOf.all(t.id).map((m) => ({
+      userId: m.user_id,
+      role: m.role,
+      addedAt: m.added_at,
+      email: m.email ?? undefined,
+    }));
+    const row = { id: t.id, seq: Number(t.seq), name: t.name, rev: t.rev, createdAt: t.created_at };
+    restoreTenant({ ...row, file: t.file === null ? undefined : JSON.parse(t.file) }, members);
+  }
 
   const cardsOf = db.prepare("SELECT record, seq, parent_id FROM cards WHERE workspace_id = ?");
   const versionsOf = db.prepare("SELECT version FROM card_versions WHERE workspace_id = ? ORDER BY n");
@@ -246,6 +276,15 @@ export function openStore(filename) {
       `INSERT INTO server_state (id, state) VALUES (1, ?)
        ON CONFLICT (id) DO UPDATE SET state = excluded.state`,
     ),
+    upsertTenant: db.prepare(
+      `INSERT INTO tenants (id, seq, name, rev, created_at, file) VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT (id) DO UPDATE SET name = excluded.name, rev = excluded.rev, file = excluded.file`,
+    ),
+    upsertMember: db.prepare(
+      `INSERT INTO tenant_members (tenant_id, user_id, role, added_at, email) VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT (tenant_id, user_id) DO UPDATE SET role = excluded.role, email = excluded.email`,
+    ),
+    deleteMember: db.prepare("DELETE FROM tenant_members WHERE tenant_id = ? AND user_id = ?"),
   };
 
   /** The entries of `list` not yet saved, oldest first; marks them saved. */
@@ -266,6 +305,8 @@ export function openStore(filename) {
       dirty.cards.size === 0 &&
       dirty.workspaces.size === 0 &&
       dirty.deleted.size === 0 &&
+      dirty.tenants.size === 0 &&
+      dirty.members.size === 0 &&
       dirty.mutations.size === 0 &&
       dirty.blobs.size === 0 &&
       dirty.jobs.size === 0 &&
@@ -280,6 +321,18 @@ export function openStore(filename) {
     const blobPuts = [...dirty.blobs].filter(([, op]) => op === "put").map(([key]) => key);
     db.exec("BEGIN IMMEDIATE");
     try {
+      for (const id of dirty.tenants) {
+        const t = tenantById(id);
+        if (t) q.upsertTenant.run(id, t.seq, t.name, t.rev, t.createdAt, t.file ? JSON.stringify(t.file) : null);
+      }
+      for (const [tenantId, ids] of dirty.members) {
+        const t = tenantById(tenantId);
+        for (const userId of ids) {
+          const m = t?.members.get(userId);
+          if (m) q.upsertMember.run(tenantId, userId, m.role, m.addedAt, m.email ?? null);
+          else q.deleteMember.run(tenantId, userId);
+        }
+      }
       for (const id of dirty.deleted) q.deleteWorkspace.run(id);
       for (const id of dirty.workspaces) {
         const ws = workspaceById(id);
@@ -357,6 +410,8 @@ export function openStore(filename) {
       throw error;
     }
     for (const key of blobPuts) blobSaved(key);
+    dirty.tenants.clear();
+    dirty.members.clear();
     dirty.deleted.clear();
     dirty.workspaces.clear();
     dirty.cards.clear();

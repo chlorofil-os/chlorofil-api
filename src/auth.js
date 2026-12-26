@@ -6,18 +6,26 @@
  *
  *   { "users": [{ "id": "ana", "name": "Ana", "email": "ana@example.com",
  *                 "tokenSha256": "<hex SHA-256 of the token>" }],
- *     "groups": { "crew": ["ana", "ben"] } }
+ *     "groups": { "crew": ["ana", "ben"] },
+ *     "tenants": { "acme": { "name": "Acme", "members": { "ana": "admin", "ben": "member" } } } }
  *
  * `token` (plain) is accepted instead of `tokenSha256` for development files. A user id is the
  * `user` principal id grants name; `email` lets an `email` principal reach the user; `groups`
- * expands `group` principals (spec 06-persistence-sync §5.2).
+ * expands `group` principals (spec 06-persistence-sync §5.2). `tenants` (optional) names tenants
+ * by id (letters, digits, `.`, `_`, `-`, at most 128) with a `name` (default: the id capitalised)
+ * and each member's role, `member` or `admin` (decision 249); the engine applies it at boot
+ * (`provisionTenants`), and a user it names in no tenant joins the tenant `default` as `member`.
  */
 import { createHash, timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
 
 const sha256 = (text) => createHash("sha256").update(text, "utf8").digest();
+const TENANT_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
-/** Reads and checks a users file; throws with the first problem. */
+/**
+ * Reads and checks a users file; throws with the first problem. `tenants` comes back as a Map of
+ * id → `{ name?, members: [userId, role][] }`.
+ */
 export function loadUsers(file) {
   const parsed = JSON.parse(readFileSync(file, "utf8"));
   if (!parsed || !Array.isArray(parsed.users)) throw new Error(`${file}: "users" must be an array`);
@@ -47,7 +55,28 @@ export function loadUsers(file) {
       Array.isArray(members) ? members.filter((m) => users.has(m)) : [],
     ]),
   );
-  return { users, groups };
+  const tenants = new Map();
+  const listed = parsed.tenants ?? {};
+  if (!listed || typeof listed !== "object" || Array.isArray(listed)) {
+    throw new Error(`${file}: "tenants" must be an object`);
+  }
+  for (const [id, t] of Object.entries(listed)) {
+    if (!TENANT_ID.test(id)) throw new Error(`${file}: tenant id ${JSON.stringify(id)} is not letters, digits, . _ - (at most 128)`);
+    if (!t || typeof t !== "object" || Array.isArray(t)) throw new Error(`${file}: tenants.${id} must be an object`);
+    if (t.name !== undefined && (typeof t.name !== "string" || !t.name || [...t.name].length > 200)) {
+      throw new Error(`${file}: tenants.${id}.name must be a string of 1 to 200 characters`);
+    }
+    const members = t.members ?? {};
+    if (!members || typeof members !== "object" || Array.isArray(members)) {
+      throw new Error(`${file}: tenants.${id}.members must be an object of user id → role`);
+    }
+    for (const [user, role] of Object.entries(members)) {
+      if (!users.has(user)) throw new Error(`${file}: tenants.${id}.members names ${user}, who is not in "users"`);
+      if (role !== "member" && role !== "admin") throw new Error(`${file}: tenants.${id}.members.${user} must be member or admin`);
+    }
+    tenants.set(id, { ...(t.name === undefined ? {} : { name: t.name }), members: Object.entries(members) });
+  }
+  return { users, groups, tenants };
 }
 
 /** Resolves requests to users and serves the engine's directory hooks. */

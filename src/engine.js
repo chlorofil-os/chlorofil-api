@@ -4,7 +4,8 @@
  *
  * Derived from the ChloroFilOS contract fake (chlorofil `contract/fake/server.mjs`, 655d736, with
  * the structured assistant turns of 2048e402) by way of the chlorofil-collab engine, whose
- * persistence hooks it keeps. Differences from the fake:
+ * persistence hooks it keeps; tenants and members ported from the fake of 0.7.0 (76ec0424).
+ * Differences from the fake:
  * - configuration from `API_*` environment variables, not argv (`flag`);
  * - revisions and checkpoints are stable across restarts (`BOOT` is fixed, counters persisted);
  * - identity comes from src/auth.js (`req.apiUser`, the `directory` hooks), not `Bearer user:<name>`;
@@ -14,7 +15,10 @@
  *   timers (scheduled notifications, held deliveries) flush through `afterBackground`;
  * - deliveries go to the transport src/delivery.js installs (signed webhooks), not a log;
  * - no `/_fake/*` test hooks and no OAuth connectors; `handle(req, res)` is exported instead of a
- *   listening server.
+ *   listening server;
+ * - tenants are not `acme` and `globex` but the users file's (`provisionTenants`) and
+ *   DEFAULT_TENANT, which holds workspaces saved before tenants and users the file puts in none;
+ *   the caller of a server without auth is admin of every tenant.
  */
 import { createHash, createHmac, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -61,11 +65,13 @@ const MAX_BLOB_BYTES = Number(flag("max-blob-bytes", String(10 * 1024 * 1024)));
 const ASSISTANT_UPSTREAM = (process.env.API_ASSISTANT_UPSTREAM ?? "").replace(/\/+$/, "");
 /**
  * Default features: everything but `assistant`, which is on with an upstream model
- * (API_ASSISTANT_UPSTREAM) or a stub script (API_ASSISTANT_SCRIPT, the scripted turns below).
+ * (API_ASSISTANT_UPSTREAM) or a stub script (API_ASSISTANT_SCRIPT, the scripted turns below), and
+ * `tenantCreate` without auth: there one caller is in every tenant, so a second tenant would make
+ * its unscoped `POST /workspaces` need `tenantId`.
  */
 const FEATURES = flag(
   "features",
-  `import,importAsync,export,history${BEARER ? ",activity,notifications" : ""}${process.env.API_ASSISTANT_SCRIPT || ASSISTANT_UPSTREAM ? ",assistant" : ""}`,
+  `import,importAsync,export,history${BEARER ? ",activity,notifications,tenantCreate" : ""}${process.env.API_ASSISTANT_SCRIPT || ASSISTANT_UPSTREAM ? ",assistant" : ""}`,
 ).split(",").filter(Boolean);
 const IMPORT = FEATURES.includes("import");
 /** `--features export`: `GET …/export`. */
@@ -82,6 +88,8 @@ const HISTORY = FEATURES.includes("history") && LEVELS.includes("L1");
 /** `limits.historyRetentionSeconds` with feature history; versions past 10000 per workspace drop. */
 const HISTORY_RETENTION = 2592000;
 const MAX_VERSIONS = 10000;
+/** `--features tenantCreate` (needs L1): `POST /tenants`; without it tenants come from the users file. */
+const TENANT_CREATE = FEATURES.includes("tenantCreate") && LEVELS.includes("L1");
 if ((FEATURES.includes("activity") && !ACTIVITY) || (FEATURES.includes("notifications") && !NOTIFICATIONS)) {
   console.error("api: activity needs L1 and bearer auth, notifications bearer auth (API_USERS_FILE)");
 }
@@ -130,13 +138,17 @@ const now = () => new Date().toISOString();
 /**
  * What writes changed since the last flush (src/store.js): card records by workspace, workspaces
  * whose other state (meta, grants, links, schemas, scheduled, ui) may have changed, deleted
- * workspaces, push mutations to remember. `handle` flushes after every request; background work
- * (a scheduled notification's timer) calls `afterBackground`.
+ * workspaces, tenants and their members, push mutations to remember. `handle` flushes after every
+ * request; background work (a scheduled notification's timer) calls `afterBackground`.
  */
 export const dirty = {
   cards: new Map(),
   workspaces: new Set(),
   deleted: new Set(),
+  /** Tenant ids whose row (name, rev, users-file record) changed. */
+  tenants: new Set(),
+  /** Tenant id → user ids added, changed or removed. */
+  members: new Map(),
   mutations: new Set(),
   /** Inboxes, channels, preferences, push subscriptions, watches or held deliveries may have changed. */
   notifications: false,
@@ -157,6 +169,12 @@ const markCard = (wsId, id) => {
   const ids = dirty.cards.get(wsId) ?? new Set();
   ids.add(id);
   dirty.cards.set(wsId, ids);
+};
+const markMember = (tenantId, userId) => {
+  dirty.tenants.add(tenantId);
+  const ids = dirty.members.get(tenantId) ?? new Set();
+  ids.add(userId);
+  dirty.members.set(tenantId, ids);
 };
 /** The flush src/store.js installs: writes `dirty` to the database and clears it. */
 let flush = async () => {};
@@ -193,7 +211,8 @@ function indexKey(i) {
 const workspaces = new Map();
 
 /**
- * @typedef {{ id: string, records: Map<string, any>, seqs: Map<string, number>, seq: number,
+ * @typedef {{ id: string, tenantId: string, records: Map<string, any>, seqs: Map<string, number>,
+ *   seq: number,
  *   streams: Set<{ res: import("node:http").ServerResponse, user: string | null }>,
  *   docRev: string | null, ui: any, createdAt: string, updatedAt: string,
  *   schemas: { rev: string, info: any }, grants: Map<string, any>, links: Map<string, any>,
@@ -201,10 +220,12 @@ const workspaces = new Map();
  *   parents: Map<string, string | null> }} Workspace
  */
 
-function newWorkspace(id) {
+/** A new workspace of tenant `tenantId` (fixed at creation, decision 248). */
+function newWorkspace(id, tenantId) {
   const at = now();
   const ws = {
     id,
+    tenantId,
     records: new Map(),
     seqs: new Map(),
     seq: 0,
@@ -267,9 +288,10 @@ function lineage(ws, id) {
 const linkLive = (link) => !link.expiresAt || Date.parse(link.expiresAt) > Date.now();
 
 /**
- * `user`'s effective role on `id` and where it comes from: the highest grant or redeemed live
- * link on the card or an ancestor (`path`: the card and its ancestors, default its live
- * lineage). Without L4 everyone is an owner.
+ * `user`'s effective role on `id` and where it comes from: an admin of the workspace's tenant
+ * holds `owner` on every card (decision 249, source `tenant-admin`), else the highest grant or
+ * redeemed live link on the card or an ancestor (`path`: the card and its ancestors, default its
+ * live lineage). Without L4 everyone is an owner.
  */
 function access(ws, user, id, path = lineage(ws, id)) {
   if (!SHARE) return { role: "owner", source: { kind: "workspace-owner" } };
@@ -277,6 +299,7 @@ function access(ws, user, id, path = lineage(ws, id)) {
   const consider = (role, source) => {
     if (!best.role || RANK[role] > RANK[best.role]) best = { role, source };
   };
+  if (tenantAdminOf(ws, user) && path.length > 0) consider("owner", { kind: "tenant-admin" });
   const ids = new Set(path);
   for (const g of ws.grants.values()) {
     if (ids.has(g.cardId) && names(g.principal, user)) consider(g.role, { kind: "grant", cardId: g.cardId });
@@ -300,9 +323,10 @@ function need(ws, user, id, min) {
   }
 }
 
-/** Whether `user` reaches any card of `ws` (a grant or a redeemed link). */
+/** Whether `user` reaches any card of `ws` (an admin of its tenant, a grant or a redeemed link). */
 const hasAccess = (ws, user) =>
   !SHARE ||
+  tenantAdminOf(ws, user) ||
   [...ws.grants.values()].some((g) => names(g.principal, user)) ||
   (ws.redeemed.get(user)?.size ?? 0) > 0;
 
@@ -892,16 +916,25 @@ const requireLevel = (level, what) => {
 
 const workspaceInfo = (ws) => ({
   id: ws.id,
+  tenantId: ws.tenantId,
   title: ws.records.get("root")?.title ?? "",
+  ...(ws.records.get("root")?.type ? { rootType: ws.records.get("root").type } : {}),
   rev: ws.docRev,
   createdAt: ws.createdAt,
   updatedAt: ws.updatedAt,
 });
 
+/** A contract `Workspace` as `user` sees it: with their root `role` at L4. */
+const workspaceView = (ws, user) => ({
+  ...workspaceInfo(ws),
+  ...(SHARE ? { role: roleOf(ws, user, "root") ?? undefined } : {}),
+});
+
 /* ------------------------------------------------------------------ operations */
 
 /**
- * `GET /workspaces`: the caller's workspaces by id, `limit` per page (default 200, at most
+ * `GET /workspaces`: the caller's workspaces by id, of tenant `tenant` when given (403
+ * `not-member` unless the caller is in it), `limit` per page (default 200, at most
  * `limits.maxPullLimit`). The cursor is the last id served (keyset), so workspaces created or
  * deleted between pages neither repeat nor shift the rest; any cursor string is a position.
  */
@@ -909,13 +942,19 @@ function listWorkspaces(url, user) {
   const raw = url.searchParams.get("limit");
   if (raw !== null && !/^[1-9]\d*$/.test(raw)) throw invalid("/limit", "limit must be an integer ≥ 1");
   const limit = raw === null ? 200 : Math.min(Number(raw), MAX_PULL_LIMIT);
+  const tenant = url.searchParams.get("tenant");
+  if (tenant !== null) {
+    checkTenantId(tenant, "/tenant");
+    tenantFor(tenant, user);
+  }
   const after = (url.searchParams.get("cursor") ?? "").toLowerCase();
   const visible = [...workspaces.values()]
-    .filter((ws) => ws.records.has("root") && hasAccess(ws, user) && ws.id.toLowerCase() > after)
+    .filter((ws) => ws.records.has("root") && (tenant === null || ws.tenantId === tenant))
+    .filter((ws) => hasAccess(ws, user) && ws.id.toLowerCase() > after)
     .sort((a, b) => (a.id.toLowerCase() < b.id.toLowerCase() ? -1 : 1));
   const items = visible.slice(0, limit);
   const next = visible.length > limit ? items.at(-1).id.toLowerCase() : null;
-  return { status: 200, body: { items: items.map(workspaceInfo), next } };
+  return { status: 200, body: { items: items.map((ws) => workspaceView(ws, user)), next } };
 }
 
 function capabilities() {
@@ -931,6 +970,7 @@ function capabilities() {
       activity: ACTIVITY,
       notifications: NOTIFICATIONS,
       history: HISTORY,
+      tenantCreate: TENANT_CREATE,
     },
     auth: BEARER ? [{ type: "bearer" }] : [{ type: "none" }],
     conflictPolicy: CONFLICT_POLICY,
@@ -1023,7 +1063,7 @@ function putDocument(req, wsId, doc, user) {
   if (!UUID.test(wsId)) throw invalid("/ws", "workspace id is not a UUID");
   const bad = treeProblem(doc) ?? metaProblem(doc.meta);
   if (bad) throw invalid(...bad);
-  const ws = existing ?? newWorkspace(wsId);
+  const ws = existing ?? newWorkspace(wsId, documentTenant(user));
   if (!exists) ownerGrant(ws, user);
   const [, writes] = collect(() => replaceTree(ws, doc.tree));
   ws.ui = doc.ui;
@@ -1136,24 +1176,35 @@ function exportWorkspace(wsId, user) {
   };
 }
 
+/**
+ * `POST /workspaces`: a workspace with an empty root of type `rootType` (default `container`,
+ * decision 298) in tenant `tenantId`, else the caller's only tenant. Idempotent on `id` for the
+ * same title, tenant and root type.
+ */
 function createWorkspace(body, user) {
   if (!body || !UUID.test(body.id ?? "")) throw invalid("/id", "id must be a UUID");
   if (typeof body.title !== "string" || chars(body.title) > 200) {
     throw invalid("/title", "title must be a string of at most 200 characters");
   }
+  const { rootType = "container" } = body;
+  if (typeof rootType !== "string" || chars(rootType) < 1 || chars(rootType) > 64) {
+    throw invalid("/rootType", "rootType must be a string of 1 to 64 characters");
+  }
+  const tenantId = tenantForCreate(body.tenantId, user);
   const existing = workspaces.get(body.id);
   if (existing?.records.has("root")) {
-    if (existing.records.get("root").title === body.title) {
-      return { status: 200, body: workspaceInfo(existing) };
+    const root = existing.records.get("root");
+    if (root.title === body.title && existing.tenantId === tenantId && root.type === rootType) {
+      return { status: 200, body: workspaceView(existing, user) };
     }
     throw problem(409, "id-conflict", "Workspace exists with different content");
   }
-  const ws = newWorkspace(body.id);
+  const ws = newWorkspace(body.id, tenantId);
   ownerGrant(ws, user);
   writeRecord(ws, "root", {
     parentId: null,
     orderKey: "V",
-    type: "container",
+    type: rootType,
     title: body.title,
     autoTitle: false,
     data: {},
@@ -1162,7 +1213,7 @@ function createWorkspace(body, user) {
   touch(ws);
   return {
     status: 201,
-    body: workspaceInfo(ws),
+    body: workspaceView(ws, user),
     headers: { Location: `/workspaces/${ws.id}`, ETag: quoted(ws.docRev) },
   };
 }
@@ -1866,11 +1917,12 @@ const nameOf = (user) => (user ? directory.nameOf(user) : "System");
 /** Users seen in any request, for `recipients.workspace` below L4. */
 const knownUsers = new Set();
 
-/** `GET /me`: the signed-in user, as the principal grants name. */
+/** `GET /me`: the signed-in user, as the principal grants name, with their tenants (decision 251). */
 function getMe(user) {
   if (!BEARER) throw notImplemented("GET /me without auth");
   const email = directory.emailOf(user);
-  return { status: 200, body: { id: user, name: nameOf(user), ...(email ? { email } : {}) } };
+  const mine = tenantsOf(user).map((t) => ({ id: t.id, name: t.name, role: tenantRole(t.id, user) }));
+  return { status: 200, body: { id: user, name: nameOf(user), ...(email ? { email } : {}), tenants: mine } };
 }
 
 /** The users a principal stands for: a user, an email's local part, a group's members. */
@@ -3170,9 +3222,9 @@ export function setBlobReader(fn) {
 }
 const MIME = /^[a-z0-9][a-z0-9!#$&^_.+-]*\/[a-z0-9][a-z0-9!#$&^_.+-]*$/;
 
-/** Whether `user` may write somewhere in `ws` (L4: an editor or owner grant or link). */
+/** Whether `user` may write somewhere in `ws` (L4: an admin of its tenant, an editor or owner grant or link). */
 function writesIn(ws, user) {
-  if (!SHARE) return true;
+  if (!SHARE || tenantAdminOf(ws, user)) return true;
   const editor = (role) => RANK[role] >= RANK.editor;
   if ([...ws.grants.values()].some((g) => names(g.principal, user) && editor(g.role))) return true;
   return [...(ws.redeemed.get(user) ?? [])].some((linkId) => {
@@ -3226,6 +3278,354 @@ function deleteBlob(ws, id, user) {
   return { status: 204 };
 }
 
+/* ------------------------------------------------------------------ tenants (L1, members L4) */
+
+/**
+ * Tenants (spec 06-persistence-sync §5.5, decisions 248–253, 311–313) by id, in creation order.
+ * Members map a user id to `{ role, addedAt, email? }` (`email`: an invite for an address no
+ * users-file user has yet); `file` is what the users file last set (`provisionTenants`).
+ * @type {Map<string, { id: string, name: string, rev: string, createdAt: string, seq: number,
+ *   members: Map<string, { role: "member" | "admin", addedAt: string, email?: string }>,
+ *   file?: { name?: string, members: Record<string, string> } }>}
+ */
+const tenants = new Map();
+/**
+ * The tenant of workspaces saved before tenants existed and of users the users file puts in no
+ * tenant (each joins it once, as `member`). Always there.
+ */
+const DEFAULT_TENANT = "default";
+const TENANT_ROLES = ["member", "admin"];
+/** The last tenant's creation number: `GET /tenants` pages in this order. */
+let tenantSeq = 0;
+/** Users put in a tenant once already: one removed from every tenant does not join DEFAULT_TENANT again. */
+const provisioned = new Set();
+
+/** A new tenant named `name`, without members. */
+function addTenant(id, name) {
+  const tenant = { id, name, rev: nextRev(), createdAt: now(), seq: ++tenantSeq, members: new Map() };
+  tenants.set(id, tenant);
+  dirty.tenants.add(id);
+  return tenant;
+}
+
+/** Gives `userId` `role` in `tenant`, adding them (with `email` for an invite) when not a member. */
+function setMember(tenant, userId, role, email) {
+  const member = tenant.members.get(userId);
+  if (member) member.role = role;
+  else tenant.members.set(userId, { role, addedAt: now(), ...(email === undefined ? {} : { email }) });
+  provisioned.add(userId);
+  markMember(tenant.id, userId);
+}
+
+/** `user`'s role in tenant `id`, else null; the caller of a server without auth is admin of every tenant. */
+function tenantRole(id, user) {
+  const tenant = tenants.get(id);
+  if (!tenant) return null;
+  if (!BEARER) return "admin";
+  return (user && tenant.members.get(user)?.role) || null;
+}
+
+/** The tenants `user` is in, in creation order. */
+const tenantsOf = (user) => [...tenants.values()].filter((t) => tenantRole(t.id, user) !== null);
+
+const NOT_MEMBER = () => problem(403, "not-member", "Not a member of this tenant");
+
+/** Tenant `id` when `user` is in it, else 403 `not-member` (an unknown tenant too, decision 311). */
+function tenantFor(id, user) {
+  if (tenantRole(id, user) === null) throw NOT_MEMBER();
+  return tenants.get(id);
+}
+
+/** 403 `forbidden` unless `user` is an admin of `tenant`. */
+function needAdmin(tenant, user) {
+  if (tenantRole(tenant.id, user) !== "admin") {
+    throw problem(403, "forbidden", "Not allowed", { detail: "Only a tenant admin can do this" });
+  }
+}
+
+/** Whether `user` is an admin of `ws`'s tenant: an implicit owner of every card in it (decision 249). */
+const tenantAdminOf = (ws, user) => SHARE && !!user && tenantRole(ws.tenantId, user) === "admin";
+
+/** 400 at `pointer` unless `value` is a contract `TenantId` (1 to 128 characters). */
+function checkTenantId(value, pointer) {
+  if (typeof value !== "string" || chars(value) < 1 || chars(value) > 128) {
+    throw invalid(pointer, `${pointer.slice(1)} must be a string of 1 to 128 characters`);
+  }
+}
+
+/** The tenant a new workspace of `user` goes into: `requested`, else their only tenant. */
+function tenantForCreate(requested, user) {
+  if (requested !== undefined) {
+    checkTenantId(requested, "/tenantId");
+    return tenantFor(requested, user).id;
+  }
+  const mine = tenantsOf(user);
+  if (mine.length > 1) {
+    throw problem(400, "tenant-required", "Name the tenant", {
+      detail: "You are in more than one tenant; give tenantId.",
+    });
+  }
+  if (mine.length === 0) throw NOT_MEMBER();
+  return mine[0].id;
+}
+
+/** The tenant a workspace created by a document `PUT` goes into: the caller's first, else DEFAULT_TENANT. */
+const documentTenant = (user) => tenantsOf(user)[0]?.id ?? DEFAULT_TENANT;
+
+const tenantView = (tenant, user) => ({
+  id: tenant.id,
+  name: tenant.name,
+  role: tenantRole(tenant.id, user) ?? "member",
+  rev: tenant.rev,
+  createdAt: tenant.createdAt,
+});
+
+/** A contract `TenantMember`: the users file's name and email, an invite's address. */
+function memberView(tenant, userId) {
+  const m = tenant.members.get(userId);
+  const email = m.email ?? directory.emailOf(userId);
+  return {
+    userId,
+    name: nameOf(userId),
+    ...(email && EMAIL.test(email) ? { email } : {}),
+    role: m.role,
+    addedAt: m.addedAt,
+  };
+}
+
+const admins = (tenant) => [...tenant.members.values()].filter((m) => m.role === "admin").length;
+
+const LAST_ADMIN = () =>
+  problem(409, "last-admin", "The tenant needs at least one admin", {
+    detail: "This is the tenant's only admin.",
+  });
+
+/** A path segment decoded, or as given when it is not valid percent-encoding. */
+function segment(raw) {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
+/** `?limit=`: default 200, at most `limits.maxPullLimit`; 400 when not an integer ≥ 1. */
+function pageLimit(url) {
+  const raw = url.searchParams.get("limit");
+  if (raw !== null && !/^[1-9]\d*$/.test(raw)) throw invalid("/limit", "limit must be an integer ≥ 1");
+  return raw === null ? 200 : Math.min(Number(raw), MAX_PULL_LIMIT);
+}
+
+/**
+ * Up to `limit` of `items` in the string order of `keyOf`, after `?cursor=` (the last key served,
+ * so items added or removed between pages neither repeat nor shift the rest; any string is a
+ * position), and `next` while more follow.
+ */
+function keysetPage(url, limit, items, keyOf) {
+  const after = url.searchParams.get("cursor") ?? "";
+  const keyed = items
+    .map((item) => [keyOf(item), item])
+    .filter(([key]) => key > after)
+    .sort(([a], [b]) => (a < b ? -1 : 1));
+  const served = keyed.slice(0, limit);
+  return { items: served.map(([, item]) => item), next: keyed.length > limit ? served.at(-1)[0] : null };
+}
+
+/** A tenant's position in `GET /tenants`: its creation number, zero-padded. */
+const tenantKey = (tenant) => String(tenant.seq).padStart(12, "0");
+/** A member's position in `GET …/members`: name, then user id (UTF-8 in hex: code point order). */
+const memberKey = (m) => `${Buffer.from(m.name).toString("hex")}.${Buffer.from(m.userId).toString("hex")}`;
+
+/** `GET /tenants`: the caller's tenants in creation order, with their role in each. */
+function listTenants(user, url) {
+  requireLevel("L1", "listTenants");
+  const got = keysetPage(url, pageLimit(url), tenantsOf(user), tenantKey);
+  return { status: 200, body: { items: got.items.map((t) => tenantView(t, user)), next: got.next } };
+}
+
+const isTenantName = (body) =>
+  isObject(body) && typeof body.name === "string" && chars(body.name) >= 1 && chars(body.name) <= 200;
+
+/** `POST /tenants` (feature `tenantCreate`): a new tenant, the caller its admin. */
+function createTenant(user, body) {
+  requireLevel("L1", "createTenant");
+  if (!TENANT_CREATE) throw notImplemented("Feature tenantCreate");
+  if (!isTenantName(body)) throw invalid("/name", "name must be a string of 1 to 200 characters");
+  const tenant = addTenant(randomUUID(), body.name);
+  if (user) setMember(tenant, user, "admin");
+  return {
+    status: 201,
+    body: tenantView(tenant, user),
+    headers: { Location: `/tenants/${tenant.id}`, ETag: quoted(tenant.rev) },
+  };
+}
+
+function getTenant(id, user) {
+  requireLevel("L1", "getTenant");
+  const tenant = tenantFor(id, user);
+  return { status: 200, body: tenantView(tenant, user), headers: { ETag: quoted(tenant.rev) } };
+}
+
+/** `PATCH /tenants/{tenantId}` (admin): a merge patch of the name, with `If-Match`. */
+function updateTenant(req, id, body, user) {
+  requireLevel("L1", "updateTenant");
+  if (!(req.headers["content-type"] ?? "").startsWith("application/merge-patch+json")) {
+    throw problem(415, "unsupported-media-type", "Use application/merge-patch+json");
+  }
+  requireIfMatch(req);
+  const tenant = tenantFor(id, user);
+  needAdmin(tenant, user);
+  requireMatch(req, tenant.rev);
+  if (!isTenantName(body)) throw invalid("/name", "name must be a string of 1 to 200 characters");
+  if (body.name !== tenant.name) {
+    tenant.name = body.name;
+    tenant.rev = nextRev();
+    dirty.tenants.add(tenant.id);
+  }
+  return { status: 200, body: tenantView(tenant, user), headers: { ETag: quoted(tenant.rev) } };
+}
+
+/** `GET /tenants/{tenantId}/members` (L4, any member): by name, then user id. */
+function listTenantMembers(id, user, url) {
+  requireLevel("L4", "listTenantMembers");
+  const limit = pageLimit(url);
+  const tenant = tenantFor(id, user);
+  const views = [...tenant.members.keys()].map((u) => memberView(tenant, u));
+  return { status: 200, body: keysetPage(url, limit, views, memberKey) };
+}
+
+/** Why `principal` is not a contract `MemberPrincipal`: [pointer, detail], else null. */
+function memberPrincipalProblem(principal) {
+  if (!isObject(principal) || !["user", "email"].includes(principal.kind)) {
+    return ["/principal/kind", "kind must be user or email"];
+  }
+  const idOk = typeof principal.id === "string" && chars(principal.id) >= 1 && chars(principal.id) <= 128;
+  if ((principal.kind === "user" || principal.id !== undefined) && !idOk) {
+    return ["/principal/id", "id must be a string of 1 to 128 characters"];
+  }
+  const emailOk = typeof principal.email === "string" && EMAIL.test(principal.email);
+  if ((principal.kind === "email" || principal.email !== undefined) && !emailOk) {
+    return ["/principal/email", "email must be an email address"];
+  }
+  return null;
+}
+
+/**
+ * `POST /tenants/{tenantId}/members` (L4, admin): adds the member or sets their role (upsert). An
+ * `email` principal is the users-file user with that address, else an invite keyed by the address
+ * (lowercased) until the users file has such a user (`provisionTenants`).
+ */
+function addTenantMember(id, user, body) {
+  requireLevel("L4", "addTenantMember");
+  const tenant = tenantFor(id, user);
+  needAdmin(tenant, user);
+  if (!isObject(body)) throw invalid("", "body must be an object");
+  const bad = memberPrincipalProblem(body.principal);
+  if (bad) throw invalid(...bad);
+  if (!TENANT_ROLES.includes(body.role)) throw invalid("/role", "role must be member or admin");
+  const { principal } = body;
+  const known = principal.kind === "user" ? principal.id : directory.userIdByEmail(principal.email);
+  const userId = known ?? principal.email.toLowerCase();
+  const existing = tenant.members.get(userId);
+  if (existing?.role === "admin" && body.role !== "admin" && admins(tenant) === 1) throw LAST_ADMIN();
+  if (existing?.role !== body.role) {
+    setMember(tenant, userId, body.role, known === undefined ? principal.email : undefined);
+  }
+  return { status: 201, body: memberView(tenant, userId) };
+}
+
+/** `PATCH /tenants/{tenantId}/members/{userId}` (L4, admin): a merge patch of the role. */
+function updateTenantMember(req, id, userId, body, user) {
+  requireLevel("L4", "updateTenantMember");
+  if (!(req.headers["content-type"] ?? "").startsWith("application/merge-patch+json")) {
+    throw problem(415, "unsupported-media-type", "Use application/merge-patch+json");
+  }
+  const tenant = tenantFor(id, user);
+  needAdmin(tenant, user);
+  if (!isObject(body) || !TENANT_ROLES.includes(body.role)) throw invalid("/role", "role must be member or admin");
+  const member = tenant.members.get(userId);
+  if (!member) throw problem(404, "not-found", "Member not found");
+  if (member.role === "admin" && body.role !== "admin" && admins(tenant) === 1) throw LAST_ADMIN();
+  if (member.role !== body.role) setMember(tenant, userId, body.role);
+  return { status: 200, body: memberView(tenant, userId) };
+}
+
+/**
+ * `DELETE /tenants/{tenantId}/members/{userId}` (L4, admin): the member goes, and with them their
+ * `user` grants and redeemed links in the tenant's workspaces (decision 311).
+ */
+function removeTenantMember(id, userId, user) {
+  requireLevel("L4", "removeTenantMember");
+  const tenant = tenantFor(id, user);
+  needAdmin(tenant, user);
+  const member = tenant.members.get(userId);
+  if (!member) throw problem(404, "not-found", "Member not found");
+  if (member.role === "admin" && admins(tenant) === 1) throw LAST_ADMIN();
+  tenant.members.delete(userId);
+  markMember(tenant.id, userId);
+  for (const ws of workspaces.values()) {
+    if (ws.tenantId !== tenant.id) continue;
+    for (const [grantId, g] of ws.grants) {
+      if (g.principal.kind === "user" && g.principal.id === userId) {
+        ws.grants.delete(grantId);
+        markWorkspace(ws.id);
+      }
+    }
+    if (ws.redeemed.delete(userId)) markWorkspace(ws.id);
+  }
+  return { status: 204 };
+}
+
+const capitalized = (id) => id.charAt(0).toUpperCase() + id.slice(1);
+
+/**
+ * Boot, after src/store.js restored the database: makes sure DEFAULT_TENANT exists, applies the
+ * users file's tenants (`fileTenants`: id → `{ name?, members: [userId, role][] }`, src/auth.js)
+ * and puts each of `users` that is in no tenant and was never provisioned into DEFAULT_TENANT as
+ * `member`. A file tenant's name and each member's role are applied when the file's value is new
+ * or changed since the boot that last applied it, so what the API changed since (a rename, a role,
+ * a removal) stays; the file never removes anyone. An email invite whose address now belongs to a
+ * users-file user becomes that user's membership.
+ */
+export function provisionTenants({ users = [], tenants: fileTenants = new Map() } = {}) {
+  if (!tenants.has(DEFAULT_TENANT)) {
+    addTenant(DEFAULT_TENANT, fileTenants.get(DEFAULT_TENANT)?.name ?? "Default");
+  }
+  for (const [id, spec] of fileTenants) {
+    const tenant = tenants.get(id) ?? addTenant(id, spec.name ?? capitalized(id));
+    const applied = tenant.file ?? { members: {} };
+    if (spec.name !== undefined && spec.name !== applied.name && spec.name !== tenant.name) {
+      tenant.name = spec.name;
+      tenant.rev = nextRev();
+    }
+    for (const [userId, role] of spec.members) {
+      provisioned.add(userId);
+      const was = Object.hasOwn(applied.members, userId) ? applied.members[userId] : undefined;
+      if (was !== role && tenant.members.get(userId)?.role !== role) setMember(tenant, userId, role);
+    }
+    tenant.file = { ...(spec.name === undefined ? {} : { name: spec.name }), members: Object.fromEntries(spec.members) };
+    dirty.tenants.add(id);
+  }
+  for (const tenant of tenants.values()) {
+    for (const [key, m] of [...tenant.members]) {
+      const userId = m.email === undefined ? undefined : directory.userIdByEmail(m.email);
+      if (!userId || userId === key) continue;
+      tenant.members.delete(key);
+      markMember(tenant.id, key);
+      const held = tenant.members.get(userId);
+      if (!held) tenant.members.set(userId, { role: m.role, addedAt: m.addedAt });
+      else if (m.role === "admin") held.role = "admin";
+      provisioned.add(userId);
+      markMember(tenant.id, userId);
+    }
+  }
+  for (const userId of users) {
+    if (provisioned.has(userId)) continue;
+    provisioned.add(userId);
+    if (tenantsOf(userId).length === 0) setMember(tenants.get(DEFAULT_TENANT), userId, "member");
+  }
+}
+
 /* ------------------------------------------------------------------ routing */
 
 const ROUTES = [
@@ -3241,8 +3641,7 @@ const ROUTES = [
     requireLevel("L1", "getWorkspace");
     const ws = workspaceOr404(c.m[1]);
     if (!hasAccess(ws, c.user)) throw problem(404, "not-found", "Workspace not found");
-    const role = SHARE ? { role: roleOf(ws, c.user, "root") ?? undefined } : {};
-    return { status: 200, body: { ...workspaceInfo(ws), ...role }, headers: { ETag: quoted(ws.docRev) } };
+    return { status: 200, body: workspaceView(ws, c.user), headers: { ETag: quoted(ws.docRev) } };
   }],
   ["DELETE", /^\/workspaces\/([^/]+)$/, (c) => deleteWorkspace(c.req, c.m[1], c.user)],
   ["POST", /^\/workspaces\/([^/]+)\/cards$/, (c) => (requireLevel("L1", "createCard"), createCard(workspaceOr404(c.m[1]), c.body, c.user))],
@@ -3274,6 +3673,14 @@ const ROUTES = [
   ["DELETE", /^\/workspaces\/([^/]+)\/blobs\/([^/]+)$/, (c) => (requireLevel("L5", "deleteBlob"), deleteBlob(workspaceOr404(c.m[1]), decodeURIComponent(c.m[2]), c.user))],
   ["POST", /^\/workspaces\/([^/]+)\/assistant\/turns$/, (c) => assistantTurn(c.res, c.m[1], c.body, c.user)],
   ["GET", /^\/me$/, (c) => getMe(c.user)],
+  ["GET", /^\/tenants$/, (c) => listTenants(c.user, c.url)],
+  ["POST", /^\/tenants$/, (c) => createTenant(c.user, c.body)],
+  ["GET", /^\/tenants\/([^/]+)$/, (c) => getTenant(segment(c.m[1]), c.user)],
+  ["PATCH", /^\/tenants\/([^/]+)$/, (c) => updateTenant(c.req, segment(c.m[1]), c.body, c.user)],
+  ["GET", /^\/tenants\/([^/]+)\/members$/, (c) => listTenantMembers(segment(c.m[1]), c.user, c.url)],
+  ["POST", /^\/tenants\/([^/]+)\/members$/, (c) => addTenantMember(segment(c.m[1]), c.user, c.body)],
+  ["PATCH", /^\/tenants\/([^/]+)\/members\/([^/]+)$/, (c) => updateTenantMember(c.req, segment(c.m[1]), segment(c.m[2]), c.body, c.user)],
+  ["DELETE", /^\/tenants\/([^/]+)\/members\/([^/]+)$/, (c) => removeTenantMember(segment(c.m[1]), segment(c.m[2]), c.user)],
   ["GET", /^\/workspaces\/([^/]+)\/people$/, (c) => listPeople(workspaceOr404(c.m[1]), c.user, c.url)],
   ["GET", /^\/workspaces\/([^/]+)\/activity$/, (c) => (requireLevel("L1", "listActivity"), listActivity(workspaceOr404(c.m[1]), c.user, c.url))],
   ["GET", /^\/me\/notifications$/, (c) => listNotifications(c.user, c.url)],
@@ -3419,7 +3826,7 @@ async function flushOrExit() {
 /** The workspace `id` in memory, else undefined. */
 export const workspaceById = (id) => workspaces.get(id);
 
-/** Global counters and the revoked link tokens: one row in `server_state`. */
+/** Global counters, the revoked link tokens and the provisioned users: one row in `server_state`. */
 export function serverState() {
   return {
     counter,
@@ -3428,12 +3835,14 @@ export function serverState() {
     userSeq,
     watchSeq,
     revokedTokens: [...revokedTokens],
+    provisioned: [...provisioned],
   };
 }
 
 /** A workspace's state besides its cards, versions and activity: one row in `workspaces`. */
 export function workspaceMeta(ws) {
   return {
+    tenantId: ws.tenantId,
     docRev: ws.docRev,
     ui: ws.ui ?? null,
     createdAt: ws.createdAt,
@@ -3456,7 +3865,7 @@ export function cardRow(ws, id) {
 /** The push mutation `id` remembered for replay, else undefined. */
 export const mutationById = (id) => mutations.get(id);
 
-/** Restores the counters and revoked tokens (boot, before any request). */
+/** Restores the counters, revoked tokens and provisioned users (boot, before any request). */
 export function restoreServerState(state) {
   counter = state.counter ?? 0;
   activitySeq = state.activitySeq ?? 0;
@@ -3464,14 +3873,37 @@ export function restoreServerState(state) {
   userSeq = state.userSeq ?? 0;
   watchSeq = state.watchSeq ?? 0;
   for (const t of state.revokedTokens ?? []) revokedTokens.add(t);
+  for (const u of state.provisioned ?? []) provisioned.add(u);
+}
+
+/** Tenant `id` in memory, else undefined (src/store.js). */
+export const tenantById = (id) => tenants.get(id);
+
+/** Restores one tenant (boot, in creation order) with its members `{ userId, role, addedAt, email? }`. */
+export function restoreTenant(row, members) {
+  const tenant = {
+    id: row.id,
+    name: row.name,
+    rev: row.rev,
+    createdAt: row.createdAt,
+    seq: row.seq,
+    members: new Map(),
+    ...(row.file ? { file: row.file } : {}),
+  };
+  for (const m of members) {
+    tenant.members.set(m.userId, { role: m.role, addedAt: m.addedAt, ...(m.email ? { email: m.email } : {}) });
+  }
+  tenants.set(tenant.id, tenant);
+  tenantSeq = Math.max(tenantSeq, tenant.seq);
 }
 
 /**
  * Restores one workspace (boot): its meta, card rows (`{ record, seq, parentId }`), versions and
- * activity, both oldest first. Re-arms its pending scheduled notifications. Nothing is marked dirty.
+ * activity, both oldest first. Re-arms its pending scheduled notifications. Nothing is marked dirty
+ * but a workspace saved before tenants, which goes into DEFAULT_TENANT and is saved so.
  */
 export function restoreWorkspace(id, meta, cards, versions, activity) {
-  const ws = newWorkspace(id);
+  const ws = newWorkspace(id, meta.tenantId ?? DEFAULT_TENANT);
   ws.docRev = meta.docRev;
   ws.ui = meta.ui === null ? undefined : meta.ui;
   ws.createdAt = meta.createdAt;
@@ -3496,7 +3928,7 @@ export function restoreWorkspace(id, meta, cards, versions, activity) {
     ws.scheduled.set(pending.id, pending);
     arm(ws, pending);
   }
-  dirty.workspaces.delete(id);
+  if (meta.tenantId !== undefined) dirty.workspaces.delete(id);
   return ws;
 }
 

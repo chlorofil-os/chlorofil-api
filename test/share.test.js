@@ -20,7 +20,12 @@ test("bearer auth: capabilities stay open, everything else needs a known token",
   assert.equal((await call("GET", "/workspaces")).status, 401);
   assert.equal((await call("GET", "/me", { headers: { Authorization: "Bearer wrong-token-000000" } })).status, 401);
   const me = await call("GET", "/me", { user: "ana" });
-  assert.deepEqual(me.json, { id: "ana", name: "ANA", email: "ana@example.com" });
+  assert.deepEqual(me.json, {
+    id: "ana",
+    name: "ANA",
+    email: "ana@example.com",
+    tenants: [{ id: "default", name: "Default", role: "member" }],
+  });
 });
 
 test("grants, roles, links, people and last-owner protection", async (t) => {

@@ -6,8 +6,10 @@
  * same check against the contract fake. Not part of `npm run check`.
  *
  * Starts `src/main.js` on FUZZ_PORT (default 4015) with an in-memory database and a users file
- * holding the user `fuzz` (bearer auth, so L4, activity and notifications are served), unless
- * FUZZ_URL names a running server. Seeds the workspace that schemathesis.toml points `ws` at,
+ * holding the user `fuzz` (bearer auth, so L4, activity and notifications are served) as the only
+ * admin of the tenant `acme` that schemathesis.toml points `tenantId` at (the framework runs its
+ * fake with `--tenants acme=fuzz:admin`, decision 312), unless FUZZ_URL names a running server.
+ * Seeds the workspace that schemathesis.toml points `ws` at (in `acme`, the fuzz user's tenant),
  * skips the SSE streams (they never end) and the assistant (not configured). Runs `uvx
  * schemathesis==<VERSION>` by default; FUZZ_RUNNER=docker uses the pinned image instead. Extra
  * arguments go to `schemathesis run`. Exit code: Schemathesis's.
@@ -34,7 +36,13 @@ const dir = mkdtempSync(join(tmpdir(), "chlorofil-api-fuzz-"));
 /** The server as a child process; resolves once it listens. */
 function startServer() {
   const users = join(dir, "users.json");
-  writeFileSync(users, JSON.stringify({ users: [{ id: "fuzz", name: "Fuzz", email: "fuzz@example.com", token: TOKEN }] }));
+  writeFileSync(
+    users,
+    JSON.stringify({
+      users: [{ id: "fuzz", name: "Fuzz", email: "fuzz@example.com", token: TOKEN }],
+      tenants: { acme: { name: "Acme", members: { fuzz: "admin" } } },
+    }),
+  );
   const child = spawn(process.execPath, [resolve(root, "src", "main.js")], {
     env: {
       ...process.env,

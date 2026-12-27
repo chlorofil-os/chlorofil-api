@@ -32,12 +32,23 @@ async function check(id, fn) {
   }
 }
 
-/** The counter titled "Cups of coffee" as the server stores it, else undefined. */
+/**
+ * The counter titled "Cups of coffee" as the server stores it, else undefined. On 0.7 the app's
+ * backend directory creates the first workspace with an id of its own (decision 250; the mount's
+ * `workspaceId` is only the offline fallback, decision 321), so the counter is looked up in every
+ * workspace the server lists.
+ */
 async function serverCount() {
-  const res = await fetch(`${API_URL}/workspaces/${WS}/sync/pull`);
-  if (!res.ok) return undefined;
-  const { changes } = await res.json();
-  return changes.find((r) => r.title === "Cups of coffee" && !r.deleted)?.data?.count;
+  const list = await fetch(`${API_URL}/workspaces`);
+  if (!list.ok) return undefined;
+  for (const { id } of (await list.json()).items) {
+    const res = await fetch(`${API_URL}/workspaces/${id}/sync/pull`);
+    if (!res.ok) continue;
+    const { changes } = await res.json();
+    const count = changes.find((r) => r.title === "Cups of coffee" && !r.deleted)?.data?.count;
+    if (count !== undefined) return count;
+  }
+  return undefined;
 }
 
 /** Opens the "Cups of coffee" counter's full view on `page`; resolves its count text. */

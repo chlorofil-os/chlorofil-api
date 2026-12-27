@@ -221,3 +221,28 @@ test("tiles: shape and spans per breakpoint ride the card; malformed tiles are 4
   const good = await call("PUT", `/workspaces/${uuid()}/document`, { headers: { "If-None-Match": "*" }, body: { tree } });
   assert.equal(good.status, 201, good.text);
 });
+
+test("cards: a closed dock card takes its tabs (links) on a create, a move and a push, and nothing else", async (t) => {
+  const { call } = await start(t);
+  const ws = await workspace(call);
+  const base = `/workspaces/${ws}/cards`;
+  const closed = { capabilities: { canAddChildren: false } };
+  const target = (await call("POST", base, { body: cardBody("root") })).json;
+  const tab = (parentId) => cardBody(parentId, { type: "link", title: "Link", data: { targetId: target.id } });
+  const dock = (await call("POST", base, { body: cardBody("root", { type: "dock", title: "Dock", ...closed }) })).json;
+  assert.equal((await call("POST", base, { body: tab(dock.id) })).status, 201);
+  const loose = (await call("POST", base, { body: tab("root") })).json;
+  const moved = await call("POST", `${base}/${loose.id}/move`, {
+    body: { newParentId: dock.id, orderKey: "W" },
+    headers: { "If-Match": JSON.stringify(loose.rev) },
+  });
+  assert.equal(moved.status, 200);
+  const record = tab(dock.id);
+  const pushed = await call("POST", `/workspaces/${ws}/sync/push`, {
+    body: { mutations: [{ mutationId: uuid(), baseRev: null, record }] },
+  });
+  assert.deepEqual([pushed.json.applied.length, pushed.json.rejected], [1, []]);
+  assert.equal((await call("POST", base, { body: cardBody(dock.id) })).json.type, "urn:chlorofil:problem:parent-closed");
+  const vault = (await call("POST", base, { body: cardBody("root", { type: "vault", ...closed }) })).json;
+  assert.equal((await call("POST", base, { body: tab(vault.id) })).json.type, "urn:chlorofil:problem:parent-closed");
+});

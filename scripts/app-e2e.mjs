@@ -51,7 +51,8 @@ async function openCounter(page) {
   return count;
 }
 
-const browser = await chromium.launch({ headless: true });
+// Headed with E2E_HEADED=1 (a local display), else headless (CI).
+const browser = await chromium.launch({ headless: process.env.E2E_HEADED !== "1" });
 const errors = [];
 const failed = [];
 /** Records the page's console errors (not the browser's own "Failed to load resource" lines) and failed responses. */

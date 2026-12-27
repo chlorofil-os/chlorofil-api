@@ -2,7 +2,7 @@
 
 Status of every operation in [contract/openapi.yaml](../contract/openapi.yaml) and every channel
 and event in [contract/asyncapi.yaml](../contract/asyncapi.yaml), vendored from the framework at
-`87ac994b`. "Before" is the first commit (`b3fe682`, L0 only); "Now" is this tree.
+tag `v0.7.1`. "Before" is the first commit (`b3fe682`, L0 only); "Now" is this tree.
 
 - **implemented**: served with the contract's validation, status codes and persistence.
 - **partial**: served, but part of what the operation can do depends on something this backend
@@ -29,11 +29,11 @@ and event in [contract/asyncapi.yaml](../contract/asyncapi.yaml), vendored from 
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | capabilities | `getCapabilities` | GET `/capabilities` | L0 | any | implemented | implemented |  |
 | document | `getDocument` | GET `/workspaces/{ws}/document` | L0 | any | implemented | implemented | weak `If-None-Match` list match; `*` does not 304 |
-| document | `putDocument` | PUT `/workspaces/{ws}/document` | L0 | any | implemented | implemented | at L1+ derives records, tombstones dropped cards, `workspace.reset` |
+| document | `putDocument` | PUT `/workspaces/{ws}/document` | L0 | any | implemented | implemented | at L1+ derives records, tombstones dropped cards, `workspace.reset` (`document-replaced`) |
 | workspaces | `listWorkspaces` | GET `/workspaces` | L1 | any | missing (501) | implemented | keyset pages by workspace id (`limit` default 200, at most `maxPullLimit`) |
 | workspaces | `createWorkspace` | POST `/workspaces` | L1 | any | missing (501) | implemented |  |
 | workspaces | `getWorkspace` | GET `/workspaces/{ws}` | L1 | any | missing (501) | implemented |  |
-| workspaces | `deleteWorkspace` | DELETE `/workspaces/{ws}` | L1 | any | missing (501) | implemented |  |
+| workspaces | `deleteWorkspace` | DELETE `/workspaces/{ws}` | L1 | any | missing (501) | implemented | drops the workspace's scheduled notifications |
 | cards | `createCard` | POST `/workspaces/{ws}/cards` | L1 | any | missing (501) | implemented |  |
 | cards | `getCard` | GET `/workspaces/{ws}/cards/{id}` | L1 | any | missing (501) | implemented |  |
 | cards | `patchCard` | PATCH `/workspaces/{ws}/cards/{id}` | L1 | any | missing (501) | implemented |  |
@@ -43,7 +43,7 @@ and event in [contract/asyncapi.yaml](../contract/asyncapi.yaml), vendored from 
 | blobs | `uploadBlob` | POST `/workspaces/{ws}/blobs` | L5 | any | missing (501) | implemented |  |
 | blobs | `getBlob` | GET `/workspaces/{ws}/blobs/{blobId}` | L5 | any | missing (501) | implemented |  |
 | blobs | `deleteBlob` | DELETE `/workspaces/{ws}/blobs/{blobId}` | L5 | any | missing (501) | implemented |  |
-| sync | `syncPull` | GET `/workspaces/{ws}/sync/pull` | L2 | any | missing (501) | implemented |  |
+| sync | `syncPull` | GET `/workspaces/{ws}/sync/pull` | L2 | any | missing (501) | implemented | an empty page answers the request's checkpoint |
 | sync | `syncPush` | POST `/workspaces/{ws}/sync/push` | L2 | any | missing (501) | implemented |  |
 | sync | `syncStream` | GET `/workspaces/{ws}/sync/stream` | L3 | any | missing (501) | implemented | SSE, `Last-Event-ID` / `lastEventId` resume, tickets |
 | sync | `createStreamTicket` | POST `/workspaces/{ws}/sync/stream-ticket` | L3 · streamTicket | any | missing (501) | implemented | single use, 60 s, saved hashed in SQLite |
@@ -54,7 +54,7 @@ and event in [contract/asyncapi.yaml](../contract/asyncapi.yaml), vendored from 
 | share | `listLinkTokens` | GET `/workspaces/{ws}/cards/{id}/links` | L4 | bearer | missing (501) | implemented |  |
 | share | `createLinkToken` | POST `/workspaces/{ws}/cards/{id}/links` | L4 | bearer | missing (501) | implemented |  |
 | share | `revokeLinkToken` | DELETE `/workspaces/{ws}/cards/{id}/links/{linkId}` | L4 | bearer | missing (501) | implemented |  |
-| share | `redeemLinkToken` | POST `/links/{token}` | L4 | bearer | missing (501) | implemented |  |
+| share | `redeemLinkToken` | POST `/links/{token}` | L4 | bearer | missing (501) | implemented | 401 without a signed-in caller |
 | schemas | `getSchemas` | GET `/workspaces/{ws}/schemas` | L1 | any | missing (501) | implemented |  |
 | schemas | `putSchemas` | PUT `/workspaces/{ws}/schemas` | L1 · schemasWrite | any | missing (501) | implemented |  |
 | transfer | `exportWorkspace` | GET `/workspaces/{ws}/export` | L0 · export | any | missing (501) | implemented |  |

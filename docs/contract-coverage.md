@@ -122,13 +122,15 @@ tag `v0.7.1`. "Before" is the first commit (`b3fe682`, L0 only); "Now" is this t
 
 ### Schemathesis diagnosis
 
-From a run with `--report har,ndjson,json` (4912 cases) and the default run (24061 cases):
+From a run with `--report har,ndjson,json` (4912 cases) and the default run (24061 cases), checked
+again against the 0.7.1 contract in CI (12741 cases, 6 errored, no failure):
 
 - **Errored cases** (1 to 34 per run): the run report lists no error and the HAR has one response
   fewer than cases, with no 5xx at all. They are cases Schemathesis could not send: its capability
   probe reports that a NULL byte in a header is refused, which Node's HTTP parser does before the
   server sees the request. No server defect.
-- **"Schema validation mismatch"** (15 or 16 operations): `positive_data_acceptance` passed for every
+- **"Schema validation mismatch"** (15 to 17 operations; 0.7 adds `PATCH /tenants/{tenantId}` and
+  `POST /links/{token}`, for a generated tenant or token): `positive_data_acceptance` passed for every
   operation, so no schema-valid request got an undocumented status. Per operation, the 4xx are:
   - state the generator cannot know: a generated `If-Match` → 412 (`putDocument` 414 of 456,
     `importWorkspace` 390 of 417, `putSchemas` 198 of 215, `moveCard`, `deleteCard`,
@@ -140,6 +142,12 @@ From a run with `--report har,ndjson,json` (4912 cases) and the default run (240
     channel and connect operations), a cursor the server did not issue
     (`listScheduledNotifications`), a non-`*` `If-None-Match` on `putDocument`;
   - the negative-data cases of the coverage phase, which also count towards the warning.
+- **"Authentication failed"** on `DELETE /tenants/{tenantId}/members/{userId}`: only 403, the
+  contract's `NotMember` for a generated tenant the fuzz user is not in; in its own tenant the one
+  admin is the last one (409 `last-admin`). No server defect.
+- **"Missing test data"** (8 operations): generated ids find nothing (404); 7 of them are reached
+  through links whose data the run cannot reuse, and nothing links to a scheduled notification's
+  `key`.
 - Contract side: no OpenAPI link carries `$response.header.ETag` from `getDocument`,
   `getWorkspace` or `getSchemas` to `putDocument`, `importWorkspace`, `deleteWorkspace` or
   `putSchemas`, so Schemathesis never sends a current `If-Match` there and mostly sees 412.

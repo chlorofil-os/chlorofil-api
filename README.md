@@ -103,4 +103,6 @@ framework's contract changes and update `docs/contract-coverage.md`.
   counter's count reaches the server and a fresh browser context shows it, no console errors or
   unexpected failed requests. Needs network for `npm ci` and Playwright's Chromium.
 
-Gitea Actions runs `npm run check` on pushes and pull requests.
+GitHub Actions (`.github/workflows/ci.yml`) runs all three on pushes and pull requests:
+`app:check` against `main` of the public chlorofil-app, `contract:fuzz` with uv. Gitea Actions
+(`.gitea/workflows/ci.yml`) runs `npm run check`.

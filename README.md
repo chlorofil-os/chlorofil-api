@@ -65,7 +65,8 @@ supervisor restarts it from the database. One process owns the database file.
 ## Connect the starter app
 
 The [example patch](examples/chlorofil-app.patch) targets
-[chlorofil-app at c4218bf](https://github.com/chlorofil-os/chlorofil-app/tree/c4218bf7563d5a331e5cf85fccd1638846dcba0d).
+[chlorofil-app at c2111d1](https://github.com/chlorofil-os/chlorofil-app/tree/c2111d1bc993f606b459b47efe8d824f28213aa7)
+(the 0.7.1 starter; CI applies it to the app's `main`).
 With both projects side by side on the same development host, start this API, then run
 these commands in a disposable checkout of the app.
 
@@ -76,12 +77,15 @@ npm ci
 npm run dev
 ```
 
-Open the Vite URL, increment **Cups of coffee**, then open the same URL in a fresh browser
-profile. The count should persist. The sample UUID selects one shared workspace. Change it
-to start another. Existing browser-only data stays in the original browser.
+Open the Vite URL (`npm run dev -- --host 0.0.0.0` to reach it from another machine), increment
+**Cups of coffee**, then open the same URL in a fresh browser profile. The count should persist.
+The app works with every workspace this API lists (0.7, decision 250): the first start creates
+one with the seed, and **New workspace…** in the workspace menu adds more on the server. The
+sample UUID is only the workspace an offline start falls back to (decision 321). Existing
+browser-only data stays in the original browser.
 
-The patch replaces the app's `storage` option with `backend` because explicit storage takes
-precedence. It keeps the seed and assistant settings. Vite strips `/api` before forwarding
+The patch replaces the app's `directory` option with `backend` because an explicit directory
+takes precedence. It keeps the seed and assistant settings. Vite strips `/api` before forwarding
 requests to port 4014. A built app needs the equivalent same-origin proxy on its host. The client
 uses every level the server advertises (per-card sync and the stream at L2/L3).
 

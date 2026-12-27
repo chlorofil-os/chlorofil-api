@@ -88,7 +88,7 @@ uses every level the server advertises (per-card sync and the stream at L2/L3).
 ## Contract and checks
 
 `contract/openapi.yaml`, `contract/asyncapi.yaml` and `contract/schemathesis.toml` are copies of
-the framework's `contract/` at commit `76ec0424` (release 0.7.0). Replace them when the
+the framework's `contract/` at tag `v0.7.1` (release 0.7.1). Replace them when the
 framework's contract changes and update `docs/contract-coverage.md`.
 
 - `npm run check`: syntax check and `node --test` (unit tests plus HTTP tests against real server

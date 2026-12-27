@@ -385,13 +385,33 @@ function privatePathsOf(ws, type) {
   return Array.isArray(paths) ? paths : [];
 }
 
-/** The private paths of `record` that `user` may not see (L4: role below the path's level). */
-function hiddenPaths(ws, user, record) {
+/**
+ * The private paths of `record` that `user` may not see (L4: role below the path's level); `path`
+ * as in `access`.
+ */
+function hiddenPaths(ws, user, record, path) {
   if (!SHARE || !record || record.deleted) return [];
   const paths = privatePathsOf(ws, record.type);
   if (paths.length === 0) return [];
-  const role = roleOf(ws, user, record.id);
+  const { role } = access(ws, user, record.id, path);
   return paths.filter((p) => !role || RANK[role] < RANK[p.level]);
+}
+
+/**
+ * The `data` a write of `fields` to card `id` by `user` stores: at the private paths they may not
+ * see, the live `prior` record's values, or nothing on a create (its role is the parent's).
+ */
+function writableData(ws, user, id, fields, prior) {
+  const live = prior && !prior.deleted;
+  const hidden = live
+    ? hiddenPaths(ws, user, prior)
+    : hiddenPaths(ws, user, { id, type: fields.type }, [id, ...lineage(ws, fields.parentId)]);
+  let data = fields.data;
+  for (const p of hidden) {
+    const tokens = tokensOf(p.path);
+    data = withValueAt(data, tokens, live ? valueAt(prior.data, tokens) : undefined);
+  }
+  return data;
 }
 
 /** `record` as `user` may read it: its private paths above the user's role removed. */
@@ -475,12 +495,7 @@ function writeRecord(ws, id, input, stamps) {
   for (const k of STAMPS) delete fields[k];
   const prior = ws.records.get(id);
   const live = prior && !prior.deleted;
-  if (live && "data" in fields) {
-    for (const p of hiddenPaths(ws, writer, prior)) {
-      const tokens = tokensOf(p.path);
-      fields.data = withValueAt(fields.data, tokens, valueAt(prior.data, tokens));
-    }
-  }
+  if ("data" in fields) fields.data = writableData(ws, writer, id, fields, prior);
   if (live) {
     const changed = Object.keys(fields).some((k) => !sameJson(prior[k], fields[k]));
     const dropped =
@@ -1075,6 +1090,13 @@ function replaceTree(ws, tree) {
   for (const r of live(ws)) if (!kept.has(r.id)) tombstone(ws, r.id);
 }
 
+/** `workspace.reset` to the open streams after a whole-tree write. */
+function sendReset(ws, reason) {
+  for (const { res } of ws.streams) {
+    sendEvent(res, ws, "workspace.reset", ws.seq, { reason, rev: ws.docRev });
+  }
+}
+
 /** Replaces the records with the document's tree; missing cards become tombstones. */
 function putDocument(req, wsId, doc, user) {
   const existing = workspaces.get(wsId);
@@ -1098,7 +1120,8 @@ function putDocument(req, wsId, doc, user) {
   ws.ui = doc.ui;
   touch(ws);
   if (exists) appendActivity(ws, user, writes, doc.meta, doc.meta ? undefined : "replace");
-  else notifyDirectory(ws.tenantId, ws);
+  sendReset(ws, "document-replaced");
+  if (!exists) notifyDirectory(ws.tenantId, ws);
   return {
     status: exists ? 200 : 201,
     body: { rev: ws.docRev },
@@ -1131,9 +1154,7 @@ function importWorkspace(req, wsId, file, user) {
     ws.ui = undefined;
     touch(ws);
     appendActivity(ws, user, writes, undefined, "replace");
-    for (const { res } of ws.streams) {
-      sendEvent(res, ws, "workspace.reset", ws.seq, { reason: "import", rev: ws.docRev });
-    }
+    sendReset(ws, "import");
     return { rev: ws.docRev };
   };
   if (IMPORT_ASYNC) {
@@ -1340,10 +1361,11 @@ function createCard(ws, body, user) {
   fields.capabilities ??= {};
   const existing = ws.records.get(body.id);
   if (existing) {
+    fields.data = writableData(ws, user, body.id, fields, existing);
     const same =
       !existing.deleted &&
       Object.keys(fields).every((k) => sameJson(existing[k], fields[k]));
-    if (same) return { status: 200, body: existing, headers: { ETag: quoted(existing.rev) } };
+    if (same) return { status: 200, body: visible(ws, user, existing), headers: { ETag: quoted(existing.rev) } };
     throw problem(409, "id-conflict", "Card exists with different content", { cardId: body.id });
   }
   const parent = ws.records.get(body.parentId);
@@ -1356,7 +1378,7 @@ function createCard(ws, body, user) {
   appendActivity(ws, user, writes);
   return {
     status: 201,
-    body: record,
+    body: visible(ws, user, record),
     headers: { Location: `/workspaces/${ws.id}/cards/${record.id}`, ETag: quoted(record.rev) },
   };
 }
@@ -1493,9 +1515,8 @@ function patchCard(req, ws, id, body, user) {
   if ("data" in body && body.data === null) {
     throw invalid("/data", "data cannot be removed");
   }
-  if ("capabilities" in body && !isObject(body.capabilities)) {
-    throw invalid("/capabilities", "capabilities must be an object");
-  }
+  const caps = "capabilities" in body ? capabilitiesProblem(body.capabilities) : null;
+  if (caps) throw invalid("/capabilities", caps);
   const tile = body.tile == null ? null : tileProblem(body.tile);
   if (tile) throw invalid("/tile", tile);
   const binned = body.binned == null ? null : binnedProblem(body.binned);
@@ -1506,7 +1527,7 @@ function patchCard(req, ws, id, body, user) {
   const [updated, writes] = collect(() => writeRecord(ws, id, next));
   touch(ws);
   appendActivity(ws, user, writes);
-  return { status: 200, body: updated, headers: { ETag: quoted(updated.rev) } };
+  return { status: 200, body: visible(ws, user, updated), headers: { ETag: quoted(updated.rev) } };
 }
 
 function deleteCard(req, ws, id, user) {
@@ -1555,7 +1576,7 @@ function moveCard(req, ws, id, body, user) {
   );
   touch(ws);
   appendActivity(ws, user, writes);
-  return { status: 200, body: moved, headers: { ETag: quoted(moved.rev) } };
+  return { status: 200, body: visible(ws, user, moved), headers: { ETag: quoted(moved.rev) } };
 }
 
 function putSchemas(req, ws, body, user) {
@@ -1585,7 +1606,8 @@ function pull(ws, url, user) {
   );
   const page = entries.slice(0, limit);
   const hasMore = entries.length > limit;
-  const last = hasMore ? page.at(-1)[0] : ws.seq;
+  const unchanged = checkpoint !== null && page.length === 0;
+  const last = unchanged ? from : hasMore ? page.at(-1)[0] : ws.seq;
   return {
     status: 200,
     body: { changes: page.map(([, r]) => visible(ws, user, r)), checkpoint: checkpointOf(last), hasMore },
@@ -1642,7 +1664,8 @@ function applyMutation(ws, m, user) {
       return conflict();
     }
     if (existing && !lww && baseRev !== existing.rev) {
-      if (baseRev === null && sameContent(existing, fields)) {
+      const data = writableData(ws, user, id, fields, existing);
+      if (baseRev === null && sameContent(existing, { ...fields, data })) {
         return ["applied", { mutationId, id, rev: existing.rev }];
       }
       return conflict();
